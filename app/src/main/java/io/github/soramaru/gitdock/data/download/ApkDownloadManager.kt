@@ -1,0 +1,271 @@
+package io.github.soramaru.gitdock.data.download
+
+import android.app.Activity
+import android.content.ActivityNotFoundException
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.Settings
+import androidx.core.content.FileProvider
+import io.github.soramaru.gitdock.data.remote.ReleaseAsset
+import io.github.soramaru.gitdock.data.remote.consume
+import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
+
+sealed interface DownloadStatus {
+    data object Queued : DownloadStatus
+    data class Downloading(val downloadedBytes: Long, val totalBytes: Long, val speedBytesPerSec: Long) : DownloadStatus
+    data class Completed(val filePath: String, val fileSize: Long) : DownloadStatus
+    data class Failed(val error: String) : DownloadStatus
+    data object Cancelled : DownloadStatus
+}
+
+data class DownloadTask(val id: String, val repoKey: String, val filename: String, val status: DownloadStatus)
+
+private data class DownloadRequest(val repoKey: String, val release: String, val asset: ReleaseAsset, val url: String)
+
+class ApkDownloadManager(context: Context, private val http: OkHttpClient, private val scope: CoroutineScope) {
+    private val app = context.applicationContext
+    private val mutableTasks = MutableStateFlow<Map<String, DownloadTask>>(emptyMap())
+    val tasks = mutableTasks.asStateFlow()
+    private val jobs = ConcurrentHashMap<String, Job>()
+    private val requests = ConcurrentHashMap<String, DownloadRequest>()
+    private val permits = Semaphore(2)
+    private val apkPattern = Regex("[A-Za-z0-9._-]+\\.apk", RegexOption.IGNORE_CASE)
+    private val diskLock = Any()
+
+    private fun dirs(): List<File> = listOfNotNull(
+        app.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)?.let { File(it, "apks") },
+        File(app.cacheDir, "apks"),
+    )
+
+    private fun safeFilename(name: String): String = name.replace(Regex("[^A-Za-z0-9._-]"), "_").takeLast(120)
+
+    private fun component(value: String): String {
+        val normalized = value.lowercase(Locale.ROOT)
+        val clean = normalized.replace(Regex("[^a-z0-9_-]"), "_").take(55)
+        return "$clean-${normalized.hashCode().toUInt().toString(16)}"
+    }
+
+    private fun repoDirectory(repoKey: String): String {
+        val parts = repoKey.split('/')
+        require(parts.size == 2 && parts.all { it !in setOf(".", "..") && it.matches(Regex("[a-zA-Z0-9._-]+")) })
+        return repoKey
+    }
+
+    fun taskId(repoKey: String, release: String, asset: ReleaseAsset): String =
+        "${repoDirectory(repoKey)}/${component(release + "|" + asset.downloadUrl)}/${safeFilename(asset.name)}"
+
+    init {
+        scope.launch(Dispatchers.IO) {
+            synchronized(diskLock) {
+                dirs().forEach { root ->
+                    root.walkTopDown().filter { it.isFile }.forEach files@{ file ->
+                        if (file.name.endsWith(".part")) {
+                            val taskId = file.relativeTo(root).invariantSeparatorsPath.removeSuffix(".part")
+                            if (!jobs.containsKey(taskId)) file.delete()
+                            return@files
+                        }
+                        if (!apkPattern.matches(file.name)) return@files
+                        val id = file.relativeTo(root).invariantSeparatorsPath
+                        val parts = id.split('/')
+                        if (parts.size != 4) return@files
+                        val repoKey = parts.take(2).joinToString("/")
+                        if (isArchive(file)) {
+                            val task = DownloadTask(id, repoKey, file.name, DownloadStatus.Completed(file.absolutePath, file.length()))
+                            mutableTasks.update { current -> if (id in current) current else current + (id to task) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @Synchronized
+    fun start(repoKey: String, release: String, asset: ReleaseAsset, url: String) {
+        val id = taskId(repoKey, release, asset)
+        if (jobs.containsKey(id)) return
+        requests[id] = DownloadRequest(repoKey, release, asset, url)
+        val initial = DownloadTask(id, repoKey, asset.name, DownloadStatus.Queued)
+        publish(initial)
+        val job = scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
+            try {
+                permits.withPermit { download(initial, asset, url) }
+            } catch (failure: CancellationException) {
+                publish(initial.copy(status = DownloadStatus.Cancelled))
+                throw failure
+            } catch (failure: Exception) {
+                val message = (failure as? DownloadFailure)?.message ?: "下载中断，请检查网络或可用存储空间"
+                publish(initial.copy(status = DownloadStatus.Failed(message)))
+            }
+        }
+        jobs[id] = job
+        job.invokeOnCompletion { failure ->
+            if (failure is CancellationException) {
+                mutableTasks.update { current ->
+                    if (current[id]?.status == DownloadStatus.Queued) current + (id to initial.copy(status = DownloadStatus.Cancelled)) else current
+                }
+            }
+            jobs.remove(id, job)
+        }
+        job.start()
+    }
+
+    fun cancel(id: String) { jobs[id]?.cancel() }
+
+    fun retry(id: String) {
+        requests[id]?.let { start(it.repoKey, it.release, it.asset, it.url) }
+    }
+
+    private fun publish(task: DownloadTask) { mutableTasks.update { it + (task.id to task) } }
+
+    private suspend fun download(task: DownloadTask, asset: ReleaseAsset, url: String) {
+        val destination = dirs().firstNotNullOfOrNull { root ->
+            File(root, task.id).takeIf { it.parentFile?.let { parent -> parent.isDirectory || parent.mkdirs() } == true }
+        } ?: throw DownloadFailure("无法创建下载目录")
+        val part = File(destination.parentFile, "${destination.name}.part")
+        try {
+            val size = transfer(task, asset, url, part)
+            currentCoroutineContext().ensureActive()
+            if (!isArchive(part)) throw DownloadFailure("下载文件不是可识别的 APK")
+            currentCoroutineContext().ensureActive()
+            synchronized(diskLock) {
+                if (!part.renameTo(destination)) throw DownloadFailure("无法保存 APK，请删除旧文件后重试")
+                publish(task.copy(status = DownloadStatus.Completed(destination.absolutePath, size)))
+            }
+        } finally {
+            part.delete()
+        }
+    }
+
+    private suspend fun transfer(task: DownloadTask, asset: ReleaseAsset, url: String, part: File): Long {
+        var validator: String? = null
+        var retried = false
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            val offset = if (validator != null) part.length() else 0L
+            val request = Request.Builder().url(url).header("User-Agent", "GitDock-Android")
+                .header("Accept-Encoding", "identity")
+                .apply {
+                    if (offset > 0) {
+                        header("Range", "bytes=$offset-")
+                        header("If-Range", requireNotNull(validator))
+                    }
+                }.build()
+            try {
+                return http.newCall(request).consume { response ->
+                    val partial = response.code == 206
+                    if (partial && (offset == 0L || response.header("Content-Range")?.startsWith("bytes $offset-") != true)) {
+                        throw DownloadFailure("下载源返回了错误的续传位置")
+                    }
+                    validator = response.header("ETag")?.takeUnless { it.startsWith("W/") }
+                    writeBody(response, task, asset, part, if (partial) offset else 0L)
+                }
+            } catch (failure: IOException) {
+                if (failure is DownloadFailure || retried || validator == null || part.length() <= 0) throw failure
+                retried = true
+            }
+        }
+    }
+
+    private fun writeBody(response: okhttp3.Response, task: DownloadTask, asset: ReleaseAsset, part: File, offset: Long): Long {
+        if (!response.isSuccessful) throw DownloadFailure("下载失败（HTTP ${response.code}），可尝试切换下载源")
+        val body = response.body ?: throw DownloadFailure("下载响应为空")
+        val length = body.contentLength().let { if (it < 0) -1L else offset + it }
+        val total = if (asset.size > 0) asset.size else length
+        if (asset.size > 0 && length >= 0 && asset.size != length) throw DownloadFailure("文件大小与发布资产不符")
+        var bytes = offset
+        var lastTime = System.nanoTime()
+        var lastBytes = offset
+        publish(task.copy(status = DownloadStatus.Downloading(offset, total, 0)))
+        FileOutputStream(part, offset > 0).buffered().use { output ->
+            val buffer = ByteArray(64 * 1024)
+            val input = body.byteStream()
+            while (true) {
+                val count = input.read(buffer)
+                if (count < 0) break
+                bytes += count
+                if (total > 0 && bytes > total) throw DownloadFailure("文件大小与发布资产不符")
+                output.write(buffer, 0, count)
+                val now = System.nanoTime()
+                val elapsed = now - lastTime
+                if (elapsed >= 250_000_000L) {
+                    publish(task.copy(status = DownloadStatus.Downloading(bytes, total, (bytes - lastBytes) * 1_000_000_000L / elapsed)))
+                    lastTime = now
+                    lastBytes = bytes
+                }
+            }
+        }
+        if (bytes == 0L || total > 0 && bytes != total) throw DownloadFailure("文件不完整，请重新下载")
+        return bytes
+    }
+
+    @Suppress("DEPRECATION")
+    private fun isArchive(file: File): Boolean = runCatching {
+        if (Build.VERSION.SDK_INT >= 33) {
+            app.packageManager.getPackageArchiveInfo(file.absolutePath, PackageManager.PackageInfoFlags.of(0)) != null
+        } else app.packageManager.getPackageArchiveInfo(file.absolutePath, 0) != null
+    }.getOrDefault(false)
+
+    fun install(activity: Activity, completed: DownloadStatus.Completed): String? {
+        val file = File(completed.filePath)
+        if (!file.isFile) return "APK 文件已不存在，请重新下载"
+        return try {
+            if (!app.packageManager.canRequestPackageInstalls()) {
+                activity.startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${app.packageName}")))
+                "请允许 GitDock 安装未知应用，返回后再点安装"
+            } else {
+                val uri = FileProvider.getUriForFile(app, "${app.packageName}.files", file)
+                activity.startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, "application/vnd.android.package-archive")
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+                null
+            }
+        } catch (_: ActivityNotFoundException) {
+            "此设备没有可用的系统安装器或权限设置页面"
+        } catch (_: IllegalArgumentException) {
+            "无法共享该 APK，请重新下载"
+        } catch (_: SecurityException) {
+            "系统阻止了安装，请检查设备的安装权限"
+        }
+    }
+
+    suspend fun delete(id: String): Boolean = withContext(Dispatchers.IO) {
+        synchronized(diskLock) {
+            val item = tasks.value[id] ?: return@synchronized false
+            val completed = item.status as? DownloadStatus.Completed
+            if (completed != null) {
+                val file = File(completed.filePath)
+                if (file.exists() && !file.delete()) return@synchronized false
+            } else if (item.status == DownloadStatus.Queued || item.status is DownloadStatus.Downloading) return@synchronized false
+            requests.remove(id)
+            mutableTasks.update { it - id }
+            true
+        }
+    }
+
+    suspend fun clearCompleted(): Int = tasks.value.values.filter { it.status is DownloadStatus.Completed }.count { delete(it.id) }
+
+    private class DownloadFailure(override val message: String) : IOException(message)
+}

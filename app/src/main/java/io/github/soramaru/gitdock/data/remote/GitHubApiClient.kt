@@ -1,0 +1,143 @@
+package io.github.soramaru.gitdock.data.remote
+
+import java.io.IOException
+import kotlin.coroutines.resumeWithException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import okhttp3.Call
+import okhttp3.Callback
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+
+internal val gitDockJson = Json { ignoreUnknownKeys = true }
+
+@Serializable
+data class GitHubOwner(val login: String, @SerialName("avatar_url") val avatarUrl: String = "")
+
+@Serializable
+data class GitHubRepository(val name: String, val owner: GitHubOwner, val description: String? = null, @SerialName("private") val isPrivate: Boolean = false)
+
+@Serializable
+data class ReleaseAsset(val name: String, @SerialName("browser_download_url") val downloadUrl: String, val size: Long = -1)
+
+@Serializable
+data class GitHubRelease(
+    val id: Long,
+    @SerialName("tag_name") val tagName: String,
+    val name: String? = null,
+    val body: String? = null,
+    @SerialName("html_url") val htmlUrl: String = "",
+    @SerialName("published_at") val publishedAt: String? = null,
+    val prerelease: Boolean = false,
+    val draft: Boolean = false,
+    val assets: List<ReleaseAsset> = emptyList(),
+)
+
+data class RateLimit(val remaining: Int?, val resetAt: Long?)
+
+sealed interface GitHubResult<out T> {
+    data class Success<T>(val value: T, val etag: String?, val rateLimit: RateLimit?) : GitHubResult<T>
+    data class NotModified(val rateLimit: RateLimit?) : GitHubResult<Nothing>
+    data class NotFound(val rateLimit: RateLimit?) : GitHubResult<Nothing>
+    data class RateLimited(val resetAt: Long?) : GitHubResult<Nothing>
+    data class Error(val message: String) : GitHubResult<Nothing>
+}
+
+internal suspend fun <T> Call.consume(read: (Response) -> T): T {
+    val closed = CompletableDeferred<Unit>()
+    try {
+        return suspendCancellableCoroutine { continuation ->
+            continuation.invokeOnCancellation { cancel() }
+            enqueue(object : Callback {
+                override fun onFailure(call: Call, exception: IOException) {
+                    closed.complete(Unit)
+                    continuation.resumeWithException(exception)
+                }
+                override fun onResponse(call: Call, response: Response) {
+                    val result = runCatching { response.use(read) }
+                    closed.complete(Unit)
+                    continuation.resumeWith(result)
+                }
+            })
+        }
+    } catch (failure: CancellationException) {
+        withContext(NonCancellable) { closed.await() }
+        throw failure
+    }
+}
+
+class GitHubApiClient(
+    private val http: OkHttpClient,
+    private val baseUrl: HttpUrl = "https://api.github.com/".toHttpUrl(),
+) {
+    private val lastRateLimit = MutableStateFlow<RateLimit?>(null)
+    val rateLimit = lastRateLimit.asStateFlow()
+
+    suspend fun getRepository(owner: String, repo: String, token: String = ""): GitHubResult<GitHubRepository> =
+        request(path(owner, repo).build(), token)
+
+    suspend fun getLatestRelease(owner: String, repo: String, etag: String? = null, token: String = ""): GitHubResult<GitHubRelease> =
+        request(path(owner, repo).addPathSegments("releases/latest").build(), token, etag)
+
+    suspend fun getReleases(owner: String, repo: String, perPage: Int = 15, token: String = "", etag: String? = null): GitHubResult<List<GitHubRelease>> =
+        request(path(owner, repo).addPathSegment("releases").addQueryParameter("per_page", perPage.coerceIn(1, 100).toString()).build(), token, etag)
+
+    suspend fun getRateLimit(token: String): GitHubResult<GitHubRateLimitResponse> =
+        request(baseUrl.newBuilder().addPathSegment("rate_limit").build(), token)
+
+    private fun path(owner: String, repo: String) = baseUrl.newBuilder().addPathSegment("repos").addPathSegment(owner).addPathSegment(repo)
+
+    private suspend inline fun <reified T> request(url: HttpUrl, token: String, etag: String? = null): GitHubResult<T> = withContext(Dispatchers.IO) {
+        try {
+            val request = Request.Builder().url(url)
+                .header("Accept", "application/vnd.github+json")
+                .header("User-Agent", "GitDock-Android")
+                .header("X-GitHub-Api-Version", "2022-11-28")
+                .apply {
+                    if (token.isNotBlank()) header("Authorization", "Bearer $token")
+                    if (!etag.isNullOrBlank()) header("If-None-Match", etag)
+                }.build()
+            http.newCall(request).consume { response ->
+                val remaining = response.header("X-RateLimit-Remaining")?.toIntOrNull()
+                val reset = response.header("X-RateLimit-Reset")?.toLongOrNull()?.times(1000)
+                val rate = if (remaining != null || reset != null) RateLimit(remaining, reset) else null
+                if (rate != null) lastRateLimit.value = rate
+                val retryAt = response.header("Retry-After")?.toLongOrNull()?.let { System.currentTimeMillis() + it * 1000 }
+                when {
+                    response.code == 304 -> GitHubResult.NotModified(rate)
+                    response.code == 404 -> GitHubResult.NotFound(rate)
+                    response.code == 429 || response.code == 403 && (remaining == 0 || retryAt != null) -> GitHubResult.RateLimited(retryAt ?: reset)
+                    response.code == 403 && response.peekBody(4096).string().contains("rate limit", ignoreCase = true) -> GitHubResult.RateLimited(null)
+                    response.code == 401 -> GitHubResult.Error("GitHub Token 无效或已过期")
+                    response.code == 403 -> GitHubResult.Error("GitHub 拒绝访问，请检查 Token 权限")
+                    !response.isSuccessful -> GitHubResult.Error("GitHub 请求失败（HTTP ${response.code}）")
+                    else -> GitHubResult.Success(gitDockJson.decodeFromString<T>(response.body?.string().orEmpty()), response.header("ETag"), rate)
+                }
+            }
+        } catch (failure: CancellationException) {
+            throw failure
+        } catch (_: IOException) {
+            GitHubResult.Error("无法连接 GitHub，请检查网络后重试")
+        } catch (_: IllegalArgumentException) {
+            GitHubResult.Error("GitHub 返回的数据无法读取，或 Token 格式不正确")
+        }
+    }
+}
+
+@Serializable
+data class GitHubRateLimitResponse(val rate: CoreRateLimit)
+
+@Serializable
+data class CoreRateLimit(val remaining: Int, val reset: Long)
