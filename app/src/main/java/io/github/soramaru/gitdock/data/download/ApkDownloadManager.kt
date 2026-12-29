@@ -10,6 +10,7 @@ import android.os.Build
 import android.os.Environment
 import android.provider.Settings
 import androidx.core.content.FileProvider
+import io.github.soramaru.gitdock.data.preferences.UserPreferences
 import io.github.soramaru.gitdock.data.remote.ReleaseAsset
 import io.github.soramaru.gitdock.data.remote.consume
 import java.io.File
@@ -37,21 +38,36 @@ import okhttp3.Request
 sealed interface DownloadStatus {
     data object Queued : DownloadStatus
     data class Downloading(val downloadedBytes: Long, val totalBytes: Long, val speedBytesPerSec: Long) : DownloadStatus
-    data class Completed(val filePath: String, val fileSize: Long) : DownloadStatus
+    data class Completed(val filePath: String, val fileSize: Long, val packageName: String) : DownloadStatus
     data class Failed(val error: String) : DownloadStatus
     data object Cancelled : DownloadStatus
 }
 
-data class DownloadTask(val id: String, val repoKey: String, val filename: String, val status: DownloadStatus)
+data class DownloadTask(
+    val id: String,
+    val repoKey: String,
+    val filename: String,
+    val status: DownloadStatus,
+    val originalUrl: String? = null,
+    val expectedPackageName: String? = null,
+    val expectedSize: Long = -1,
+) {
+    internal fun downloadUrl(settings: UserPreferences): String = MirrorUrlBuilder.build(
+        requireNotNull(originalUrl) { "没有可用的原始下载链接" }, settings.downloadSourceId, settings.customMirrorPrefix,
+    )
+}
 
-private data class DownloadRequest(val repoKey: String, val release: String, val asset: ReleaseAsset, val url: String)
+internal fun archiveError(actual: String?, expected: String?): String? = when {
+    actual.isNullOrBlank() -> "下载文件不是可识别的 APK"
+    expected != null && expected != actual -> "安装包包名（$actual）与已关联应用（$expected）不一致，已阻止误装"
+    else -> null
+}
 
 class ApkDownloadManager(context: Context, private val http: OkHttpClient, private val scope: CoroutineScope) {
     private val app = context.applicationContext
     private val mutableTasks = MutableStateFlow<Map<String, DownloadTask>>(emptyMap())
     val tasks = mutableTasks.asStateFlow()
     private val jobs = ConcurrentHashMap<String, Job>()
-    private val requests = ConcurrentHashMap<String, DownloadRequest>()
     private val permits = Semaphore(2)
     private val apkPattern = Regex("[A-Za-z0-9._-]+\\.apk", RegexOption.IGNORE_CASE)
     private val diskLock = Any()
@@ -83,8 +99,11 @@ class ApkDownloadManager(context: Context, private val http: OkHttpClient, priva
             synchronized(diskLock) {
                 dirs().forEach { root ->
                     root.walkTopDown().filter { it.isFile }.forEach files@{ file ->
-                        if (file.name.endsWith(".part")) {
-                            val taskId = file.relativeTo(root).invariantSeparatorsPath.removeSuffix(".part")
+                        val temporaryDir = file.parentFile?.takeIf { it.name == ".partial" }
+                        if (temporaryDir != null || file.name.endsWith(".part")) {
+                            val taskId = if (temporaryDir != null) {
+                                File(temporaryDir.parentFile, file.name).relativeTo(root).invariantSeparatorsPath
+                            } else file.relativeTo(root).invariantSeparatorsPath.removeSuffix(".part")
                             if (!jobs.containsKey(taskId)) file.delete()
                             return@files
                         }
@@ -93,8 +112,8 @@ class ApkDownloadManager(context: Context, private val http: OkHttpClient, priva
                         val parts = id.split('/')
                         if (parts.size != 4) return@files
                         val repoKey = parts.take(2).joinToString("/")
-                        if (isArchive(file)) {
-                            val task = DownloadTask(id, repoKey, file.name, DownloadStatus.Completed(file.absolutePath, file.length()))
+                        archivePackage(file)?.let { packageName ->
+                            val task = DownloadTask(id, repoKey, file.name, DownloadStatus.Completed(file.absolutePath, file.length(), packageName))
                             mutableTasks.update { current -> if (id in current) current else current + (id to task) }
                         }
                     }
@@ -103,16 +122,20 @@ class ApkDownloadManager(context: Context, private val http: OkHttpClient, priva
         }
     }
 
-    @Synchronized
-    fun start(repoKey: String, release: String, asset: ReleaseAsset, url: String) {
+    fun start(repoKey: String, release: String, asset: ReleaseAsset, expectedPackageName: String?, settings: UserPreferences) {
         val id = taskId(repoKey, release, asset)
+        enqueue(DownloadTask(id, repoKey, asset.name, DownloadStatus.Queued, asset.downloadUrl, expectedPackageName, asset.size), settings)
+    }
+
+    @Synchronized
+    private fun enqueue(initial: DownloadTask, settings: UserPreferences) {
+        val id = initial.id
         if (jobs.containsKey(id)) return
-        requests[id] = DownloadRequest(repoKey, release, asset, url)
-        val initial = DownloadTask(id, repoKey, asset.name, DownloadStatus.Queued)
+        val url = initial.downloadUrl(settings)
         publish(initial)
         val job = scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
             try {
-                permits.withPermit { download(initial, asset, url) }
+                permits.withPermit { download(initial, url) }
             } catch (failure: CancellationException) {
                 publish(initial.copy(status = DownloadStatus.Cancelled))
                 throw failure
@@ -135,32 +158,39 @@ class ApkDownloadManager(context: Context, private val http: OkHttpClient, priva
 
     fun cancel(id: String) { jobs[id]?.cancel() }
 
-    fun retry(id: String) {
-        requests[id]?.let { start(it.repoKey, it.release, it.asset, it.url) }
+    fun retry(id: String, settings: UserPreferences) {
+        val task = tasks.value[id] ?: return
+        if (task.status is DownloadStatus.Failed || task.status == DownloadStatus.Cancelled) {
+            enqueue(task.copy(status = DownloadStatus.Queued), settings)
+        }
     }
 
     private fun publish(task: DownloadTask) { mutableTasks.update { it + (task.id to task) } }
 
-    private suspend fun download(task: DownloadTask, asset: ReleaseAsset, url: String) {
-        val destination = dirs().firstNotNullOfOrNull { root ->
-            File(root, task.id).takeIf { it.parentFile?.let { parent -> parent.isDirectory || parent.mkdirs() } == true }
-        } ?: throw DownloadFailure("无法创建下载目录")
-        val part = File(destination.parentFile, "${destination.name}.part")
+    private suspend fun download(task: DownloadTask, url: String) {
+        val (destination, part) = synchronized(diskLock) {
+            dirs().firstNotNullOfOrNull { root ->
+                val target = File(root, task.id)
+                val temporaryDir = File(target.parentFile, ".partial")
+                if (temporaryDir.isDirectory || temporaryDir.mkdirs()) target to File(temporaryDir, target.name) else null
+            } ?: throw DownloadFailure("无法创建下载目录")
+        }
         try {
-            val size = transfer(task, asset, url, part)
+            val size = transfer(task, url, part)
             currentCoroutineContext().ensureActive()
-            if (!isArchive(part)) throw DownloadFailure("下载文件不是可识别的 APK")
+            val actual = archivePackage(part)
+            archiveError(actual, task.expectedPackageName)?.let { throw DownloadFailure(it) }
             currentCoroutineContext().ensureActive()
             synchronized(diskLock) {
                 if (!part.renameTo(destination)) throw DownloadFailure("无法保存 APK，请删除旧文件后重试")
-                publish(task.copy(status = DownloadStatus.Completed(destination.absolutePath, size)))
+                publish(task.copy(status = DownloadStatus.Completed(destination.absolutePath, size, requireNotNull(actual))))
             }
         } finally {
             part.delete()
         }
     }
 
-    private suspend fun transfer(task: DownloadTask, asset: ReleaseAsset, url: String, part: File): Long {
+    private suspend fun transfer(task: DownloadTask, url: String, part: File): Long {
         var validator: String? = null
         var retried = false
         while (true) {
@@ -181,7 +211,7 @@ class ApkDownloadManager(context: Context, private val http: OkHttpClient, priva
                         throw DownloadFailure("下载源返回了错误的续传位置")
                     }
                     validator = response.header("ETag")?.takeUnless { it.startsWith("W/") }
-                    writeBody(response, task, asset, part, if (partial) offset else 0L)
+                    writeBody(response, task, part, if (partial) offset else 0L)
                 }
             } catch (failure: IOException) {
                 if (failure is DownloadFailure || retried || validator == null || part.length() <= 0) throw failure
@@ -190,12 +220,12 @@ class ApkDownloadManager(context: Context, private val http: OkHttpClient, priva
         }
     }
 
-    private fun writeBody(response: okhttp3.Response, task: DownloadTask, asset: ReleaseAsset, part: File, offset: Long): Long {
+    private fun writeBody(response: okhttp3.Response, task: DownloadTask, part: File, offset: Long): Long {
         if (!response.isSuccessful) throw DownloadFailure("下载失败（HTTP ${response.code}），可尝试切换下载源")
         val body = response.body ?: throw DownloadFailure("下载响应为空")
         val length = body.contentLength().let { if (it < 0) -1L else offset + it }
-        val total = if (asset.size > 0) asset.size else length
-        if (asset.size > 0 && length >= 0 && asset.size != length) throw DownloadFailure("文件大小与发布资产不符")
+        val total = if (task.expectedSize > 0) task.expectedSize else length
+        if (task.expectedSize > 0 && length >= 0 && task.expectedSize != length) throw DownloadFailure("文件大小与发布资产不符")
         var bytes = offset
         var lastTime = System.nanoTime()
         var lastBytes = offset
@@ -223,11 +253,12 @@ class ApkDownloadManager(context: Context, private val http: OkHttpClient, priva
     }
 
     @Suppress("DEPRECATION")
-    private fun isArchive(file: File): Boolean = runCatching {
-        if (Build.VERSION.SDK_INT >= 33) {
-            app.packageManager.getPackageArchiveInfo(file.absolutePath, PackageManager.PackageInfoFlags.of(0)) != null
-        } else app.packageManager.getPackageArchiveInfo(file.absolutePath, 0) != null
-    }.getOrDefault(false)
+    private fun archivePackage(file: File): String? = runCatching {
+        val info = if (Build.VERSION.SDK_INT >= 33) {
+            app.packageManager.getPackageArchiveInfo(file.absolutePath, PackageManager.PackageInfoFlags.of(0))
+        } else app.packageManager.getPackageArchiveInfo(file.absolutePath, 0)
+        info?.packageName?.takeIf { it.isNotBlank() }
+    }.getOrNull()
 
     fun install(activity: Activity, completed: DownloadStatus.Completed): String? {
         val file = File(completed.filePath)
@@ -259,7 +290,6 @@ class ApkDownloadManager(context: Context, private val http: OkHttpClient, priva
                 val file = File(completed.filePath)
                 if (file.exists() && !file.delete()) return@synchronized false
             } else if (item.status == DownloadStatus.Queued || item.status is DownloadStatus.Downloading) return@synchronized false
-            requests.remove(id)
             mutableTasks.update { it - id }
             true
         }

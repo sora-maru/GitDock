@@ -37,7 +37,7 @@ fun DownloadsScreen(model: GitDockViewModel, modifier: Modifier = Modifier) {
                 DockCard {
                     Text(task.filename, style = MaterialTheme.typography.titleMedium)
                     Hint(task.repoKey)
-                    DownloadAction(task, model)
+                    DownloadAction(task, model) { model.retryDownload(task.id) }
                     if (task.status is DownloadStatus.Failed || task.status == DownloadStatus.Cancelled) {
                         TextButton(onClick = { model.deleteDownload(task.id) }) { Text("移除任务") }
                     }

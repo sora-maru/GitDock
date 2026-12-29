@@ -12,6 +12,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import io.github.soramaru.gitdock.data.download.DownloadStatus
 import io.github.soramaru.gitdock.data.download.DownloadTask
+import io.github.soramaru.gitdock.data.download.archiveError
 import io.github.soramaru.gitdock.domain.FormatUtils
 import io.github.soramaru.gitdock.ui.GitDockViewModel
 
@@ -40,12 +41,14 @@ fun DownloadAction(item: DownloadTask?, model: GitDockViewModel, onStart: (() ->
             }
             is DownloadStatus.Completed -> FilledTonalButton(onClick = {
                 val activity = context as? Activity
-                val message = if (activity == null) "无法打开系统安装器" else model.downloads.install(activity, status)
+                val expected = model.repos.value.firstOrNull { it.repoKey == item?.repoKey }?.packageName
+                val message = archiveError(status.packageName, expected) ?:
+                    if (activity == null) "无法打开系统安装器" else model.downloads.install(activity, status)
                 if (message != null) model.notice(message)
             }) { Text("安装 APK") }
             is DownloadStatus.Failed, DownloadStatus.Cancelled -> {
                 Hint((status as? DownloadStatus.Failed)?.error ?: "下载已取消")
-                OutlinedButton(onClick = { if (onStart != null) onStart() else item?.let { model.downloads.retry(it.id) } }) { Text("重新下载") }
+                OutlinedButton(onClick = { if (onStart != null) onStart() else item?.let { model.retryDownload(it.id) } }) { Text("重新下载") }
             }
             null -> if (onStart != null) {
                 Button(onClick = onStart) {

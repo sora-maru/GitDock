@@ -84,6 +84,40 @@ class GitHubApiClient(
 ) {
     private val lastRateLimit = MutableStateFlow<RateLimit?>(null)
     val rateLimit = lastRateLimit.asStateFlow()
+    private val rateLock = Any()
+    private var session = 0L
+    @Volatile internal var rateLimitedUntilEpochSec = 0L
+        private set
+    @Volatile internal var limitEvent = 0L
+        private set
+
+    internal fun resetRateLimit(verified: RateLimit? = null) = synchronized(rateLock) {
+        session++
+        rateLimitedUntilEpochSec = 0L
+        lastRateLimit.value = verified
+    }
+
+    internal fun activeLimit(): GitHubResult.RateLimited? {
+        val until = rateLimitedUntilEpochSec
+        return if (until > System.currentTimeMillis() / 1000) GitHubResult.RateLimited(until * 1000) else null
+    }
+
+    internal fun canContinueBatch(event: Long): Boolean = event == limitEvent && activeLimit() == null
+
+    private fun recordRate(requestSession: Long, rate: RateLimit?, limit: GitHubResult.RateLimited?) {
+        synchronized(rateLock) {
+            if (session != requestSession) return
+            if (limit != null) {
+                val now = System.currentTimeMillis() / 1000
+                val until = limit.resetAt?.div(1000)?.takeIf { it > now } ?: (now + 60)
+                rateLimitedUntilEpochSec = maxOf(rateLimitedUntilEpochSec, until)
+                limitEvent++
+                lastRateLimit.value = RateLimit(rate?.remaining ?: 0, rateLimitedUntilEpochSec * 1000)
+            } else if (rate != null && activeLimit() == null) {
+                lastRateLimit.value = rate
+            }
+        }
+    }
 
     suspend fun getRepository(owner: String, repo: String, token: String = ""): GitHubResult<GitHubRepository> =
         request(path(owner, repo).build(), token)
@@ -95,11 +129,14 @@ class GitHubApiClient(
         request(path(owner, repo).addPathSegment("releases").addQueryParameter("per_page", perPage.coerceIn(1, 100).toString()).build(), token, etag)
 
     suspend fun getRateLimit(token: String): GitHubResult<GitHubRateLimitResponse> =
-        request(baseUrl.newBuilder().addPathSegment("rate_limit").build(), token)
+        request(baseUrl.newBuilder().addPathSegment("rate_limit").build(), token, verify = true)
 
     private fun path(owner: String, repo: String) = baseUrl.newBuilder().addPathSegment("repos").addPathSegment(owner).addPathSegment(repo)
 
-    private suspend inline fun <reified T> request(url: HttpUrl, token: String, etag: String? = null): GitHubResult<T> = withContext(Dispatchers.IO) {
+    private suspend inline fun <reified T> request(
+        url: HttpUrl, token: String, etag: String? = null, verify: Boolean = false,
+    ): GitHubResult<T> = withContext(Dispatchers.IO) {
+        val requestSession = synchronized(rateLock) { session }
         try {
             val request = Request.Builder().url(url)
                 .header("Accept", "application/vnd.github+json")
@@ -109,17 +146,22 @@ class GitHubApiClient(
                     if (token.isNotBlank()) header("Authorization", "Bearer $token")
                     if (!etag.isNullOrBlank()) header("If-None-Match", etag)
                 }.build()
+            if (!verify) activeLimit()?.let { return@withContext it }
             http.newCall(request).consume { response ->
                 val remaining = response.header("X-RateLimit-Remaining")?.toIntOrNull()
                 val reset = response.header("X-RateLimit-Reset")?.toLongOrNull()?.times(1000)
                 val rate = if (remaining != null || reset != null) RateLimit(remaining, reset) else null
-                if (rate != null) lastRateLimit.value = rate
                 val retryAt = response.header("Retry-After")?.toLongOrNull()?.let { System.currentTimeMillis() + it * 1000 }
-                when {
-                    response.code == 304 -> GitHubResult.NotModified(rate)
-                    response.code == 404 -> GitHubResult.NotFound(rate)
+                val limit = when {
                     response.code == 429 || response.code == 403 && (remaining == 0 || retryAt != null) -> GitHubResult.RateLimited(retryAt ?: reset)
                     response.code == 403 && response.peekBody(4096).string().contains("rate limit", ignoreCase = true) -> GitHubResult.RateLimited(null)
+                    else -> null
+                }
+                if (!verify) recordRate(requestSession, rate, limit)
+                when {
+                    limit != null -> limit
+                    response.code == 304 -> GitHubResult.NotModified(rate)
+                    response.code == 404 -> GitHubResult.NotFound(rate)
                     response.code == 401 -> GitHubResult.Error("GitHub Token 无效或已过期")
                     response.code == 403 -> GitHubResult.Error("GitHub 拒绝访问，请检查 Token 权限")
                     !response.isSuccessful -> GitHubResult.Error("GitHub 请求失败（HTTP ${response.code}）")

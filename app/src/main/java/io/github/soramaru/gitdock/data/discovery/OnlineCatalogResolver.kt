@@ -5,30 +5,38 @@ import io.github.soramaru.gitdock.domain.GitHubUrlParser
 import io.github.soramaru.gitdock.domain.RepoCoordinates
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
 
-class OnlineCatalogResolver(private val http: OkHttpClient) {
+class OnlineCatalogResolver(
+    private val http: OkHttpClient,
+    private val base: HttpUrl = "https://gitlab.com/fdroid/fdroiddata/-/raw/master/metadata/".toHttpUrl(),
+) {
     private sealed interface Match {
         data class Found(val repo: RepoCoordinates) : Match
         data object Missing : Match
     }
 
     private val cache = ConcurrentHashMap<String, Match>()
-    private val base = "https://gitlab.com/fdroid/fdroiddata/-/raw/master/metadata/".toHttpUrl()
     private val permits = Semaphore(3)
     private val launchLock = Mutex()
     private val packagePattern = Regex("[A-Za-z][A-Za-z0-9_]*(?:\\.[A-Za-z][A-Za-z0-9_]*)+")
     private var nextRequest = 0L
     private var pausedUntil = 0L
 
+    fun cached(packageName: String): RepoCoordinates? = (cache[packageName] as? Match.Found)?.repo
+
     suspend fun resolve(packageName: String): RepoCoordinates? = permits.withPermit {
+        currentCoroutineContext().ensureActive()
         if (!packagePattern.matches(packageName)) return@withPermit null
         cache[packageName]?.let { return@withPermit (it as? Match.Found)?.repo }
         val allowed = launchLock.withLock {
@@ -43,6 +51,7 @@ class OnlineCatalogResolver(private val http: OkHttpClient) {
         val url = base.newBuilder().addPathSegment("$packageName.yml").build()
         val request = Request.Builder().url(url).header("User-Agent", "GitDock-Android").build()
         try {
+            currentCoroutineContext().ensureActive()
             val (match, retrySeconds) = http.newCall(request).consume { response ->
                 when (response.code) {
                     200 -> {

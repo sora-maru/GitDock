@@ -16,7 +16,7 @@
 
 支持 Android 8.0 及以上版本。在 GitHub Actions 的「Android 云端构建」中手动触发，或推送到 `main`、创建面向 `main` 的拉取请求。流水线使用 Java 17 和 Gradle 8.11.1，依次执行单元测试、Lint、Debug 与 Release 构建，成功后在 Artifacts 中提供两种 APK。仓库不包含 Gradle Wrapper 二进制文件。
 
-推送 `v*` 标签会创建 GitHub Release 并附带 Release APK。正式发布前，请在仓库的 Actions Secrets 配置 `KEYSTORE_BASE64`（签名文件的 Base64）、`KEYSTORE_PASSWORD`、`KEY_ALIAS`、`KEY_PASSWORD`。未提供签名文件或在拉取请求中构建时使用临时调试签名，**不同运行之间不能保证覆盖安装**。发布新版本还需更新应用模块中的版本号和版本代码。
+推送 `v*` 标签会创建 GitHub Release 并附带 Release APK。正式发布前，请在仓库的 Actions Secrets 配置 `KEYSTORE_BASE64`（签名文件的 Base64）、`KEYSTORE_PASSWORD`、`KEY_ALIAS`、`KEY_PASSWORD`。未提供签名文件或在拉取请求中构建时使用临时调试签名；标签发布会以 `GitDock-<tag>-debug-signed.apk` 命名并在发布说明中提示，**不同运行之间不能保证覆盖安装**。发布新版本还需更新应用模块中的版本号和版本代码。
 
 ## 权限与数据
 

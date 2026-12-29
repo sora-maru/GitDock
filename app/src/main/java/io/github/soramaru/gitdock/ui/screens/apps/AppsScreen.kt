@@ -140,7 +140,7 @@ private fun RepoCard(repo: TrackedRepoEntity, model: GitDockViewModel, onOpen: (
             StatusBadge(repo)
             repo.lastError?.let { Hint(it) }
             if (choice != null && tag != null && (repo.checkStatus == CheckStatus.UPDATE_AVAILABLE || task != null)) {
-                DownloadAction(task, model) { model.download(repo.repoKey, tag, choice.asset) }
+                DownloadAction(task, model) { model.download(repo, tag, choice.asset) }
             }
         }
     }

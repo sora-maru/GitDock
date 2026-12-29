@@ -14,6 +14,8 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    outputs:
+      signing: ${{ steps.apk.outputs.signing }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -27,6 +29,7 @@ jobs:
       - run: gradle lintDebug --stacktrace
       - run: gradle assembleDebug --stacktrace
       - name: 构建可安装的 Release APK
+        id: apk
         env:
           KEYSTORE_BASE64: ${{ github.event_name != 'pull_request' && secrets.KEYSTORE_BASE64 || '' }}
           KEYSTORE_PASSWORD: ${{ github.event_name != 'pull_request' && secrets.KEYSTORE_PASSWORD || '' }}
@@ -39,9 +42,12 @@ jobs:
             export KEYSTORE_PATH="$RUNNER_TEMP/gitdock-release.jks"
             trap 'rm -f "$KEYSTORE_PATH"' EXIT
             printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
+            echo 'signing=release' >> "$GITHUB_OUTPUT"
           else
-            unset KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD
+            unset KEYSTORE_PATH KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD
+            echo 'signing=debug' >> "$GITHUB_OUTPUT"
           fi
+          unset KEYSTORE_BASE64
           gradle assembleRelease --stacktrace
       - uses: actions/upload-artifact@v4
         with:
@@ -71,8 +77,22 @@ jobs:
         with:
           name: GitDock-release
           path: release
+      - name: 标明发布包的签名类型
+        shell: bash
+        env:
+          SIGNING: ${{ needs.build.outputs.signing }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME////-}"
+          case "$SIGNING" in
+            release) name="GitDock-$tag.apk" ;;
+            debug) name="GitDock-$tag-debug-signed.apk" ;;
+            *) echo '无法确认 APK 签名类型，已停止发布' >&2; exit 1 ;;
+          esac
+          mv -- release/app-release.apk "release/$name"
       - uses: softprops/action-gh-release@v2
         with:
-          files: release/app-release.apk
+          files: release/*.apk
+          body: ${{ needs.build.outputs.signing == 'debug' && '**⚠️ 当前为临时测试签名，建议在仓库 Secrets 中配置正式签名密钥以保证后续覆盖安装兼容。**' || '此 APK 使用正式签名。' }}
           fail_on_unmatched_files: true
           generate_release_notes: true

@@ -14,7 +14,20 @@ sealed interface MarkdownBlock {
 enum class MarkdownStyle { BOLD, ITALIC, STRIKE, CODE }
 data class MarkdownInline(val text: String, val styles: Set<MarkdownStyle> = emptySet(), val url: String? = null)
 
+data class ParsedMarkdownBlock(val block: MarkdownBlock, val spans: List<MarkdownInline>)
+
 object MarkdownParser {
+    fun parse(markdown: String): List<ParsedMarkdownBlock> = blocks(markdown).map { block ->
+        val spans = when (block) {
+            is MarkdownBlock.Heading -> this.inline(block.text)
+            is MarkdownBlock.Paragraph -> this.inline(block.text)
+            is MarkdownBlock.Item -> this.inline(block.text)
+            is MarkdownBlock.Quote -> this.inline(block.text)
+            is MarkdownBlock.Code, MarkdownBlock.Rule -> emptyList()
+        }
+        ParsedMarkdownBlock(block, spans)
+    }
+
     private val heading = Regex("^\\s{0,3}(#{1,4})\\s+(.+?)\\s*#*\\s*$")
     private val fence = Regex("^ {0,3}([`]{3,}|~{3,})\\s*([^ ]*)\\s*$")
     private val list = Regex("^\\s*([-+*]|[0-9]+[.)])\\s+(.+)$")

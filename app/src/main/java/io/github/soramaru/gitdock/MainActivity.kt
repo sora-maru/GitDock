@@ -18,6 +18,8 @@ import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalView
 import androidx.core.view.WindowCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.compose.NavHost
@@ -38,6 +40,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         setContent {
+            LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { model.refreshInstalledVersions() }
             val preferences by model.preferences.collectAsStateWithLifecycle()
             GitDockTheme(preferences) {
                 val light = MaterialTheme.colorScheme.surface.luminance() > 0.5f

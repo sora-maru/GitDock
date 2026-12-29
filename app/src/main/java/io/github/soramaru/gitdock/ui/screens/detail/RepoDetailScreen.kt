@@ -126,7 +126,7 @@ fun RepoDetailScreen(key: String, model: GitDockViewModel, onBack: () -> Unit, m
     if (item != null && confirmDelete) AlertDialog(onDismissRequest = { confirmDelete = false }, title = { Text("移除追踪仓库？") }, text = {
         Column {
             Text("这不会卸载本机应用，也不会删除已经下载的 APK。")
-            if (item.source == RepoSource.AUTO_SCAN && item.packageName != null) {
+            if (item.source == RepoSource.AUTO_SCAN && (item.discoveredPackageName ?: item.packageName) != null) {
                 Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(ignore, { ignore = it }); Text("以后扫描时忽略此应用") }
             }
         }
@@ -151,7 +151,7 @@ private fun ReleaseDownloads(repo: TrackedRepoEntity, tag: String?, assetsJson: 
             Text(choice.asset.name, style = MaterialTheme.typography.titleSmall)
             Hint("${if (choice == recommended) "推荐 · " else ""}${choice.abi} · ${FormatUtils.bytes(choice.asset.size)}")
             if (!choice.compatible) Hint("此 APK 的架构可能与设备不兼容。")
-            DownloadAction(tasks[model.downloads.taskId(repo.repoKey, tag, choice.asset)], model) { model.download(repo.repoKey, tag, choice.asset) }
+            DownloadAction(tasks[model.downloads.taskId(repo.repoKey, tag, choice.asset)], model) { model.download(repo, tag, choice.asset) }
         } else Hint(if (options.isEmpty()) "此版本没有提供 APK。" else "没有适合此设备的推荐 APK，可展开手动选择。")
         if (options.isNotEmpty()) {
             TextButton(onClick = { expanded = !expanded }) { Text(if (expanded) "收起 APK 列表" else "查看全部 APK（${options.size}）") }

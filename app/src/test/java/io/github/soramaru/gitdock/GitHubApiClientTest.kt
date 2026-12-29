@@ -2,6 +2,9 @@ package io.github.soramaru.gitdock
 
 import io.github.soramaru.gitdock.data.remote.GitHubApiClient
 import io.github.soramaru.gitdock.data.remote.GitHubResult
+import io.github.soramaru.gitdock.data.repository.checkBatch
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.test.runTest
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
@@ -17,7 +20,7 @@ class GitHubApiClientTest {
 
     @Before fun start() {
         server.start()
-        api = GitHubApiClient(OkHttpClient(), server.url("/"))
+        api = GitHubApiClient(OkHttpClient.Builder().callTimeout(5, TimeUnit.SECONDS).build(), server.url("/"))
     }
 
     @After fun stop() { server.shutdown() }
@@ -49,9 +52,38 @@ class GitHubApiClientTest {
     @Test fun distinguishesRateLimitMissingReleaseAndBadResponse() = runTest {
         server.enqueue(MockResponse().setResponseCode(403).setHeader("X-RateLimit-Remaining", "0").setHeader("X-RateLimit-Reset", "1234"))
         assertEquals(GitHubResult.RateLimited(1234000), api.getLatestRelease("owner", "example"))
+        api.resetRateLimit()
         server.enqueue(MockResponse().setResponseCode(404))
         assertTrue(api.getLatestRelease("owner", "example") is GitHubResult.NotFound)
         server.enqueue(MockResponse().setBody("not json"))
         assertTrue(api.getLatestRelease("owner", "example") is GitHubResult.Error)
+    }
+
+    @Test fun queuedBatchStopsOnLimitAndResetAllowsNewRequests() = runTest {
+        val reset = System.currentTimeMillis() / 1000 + 120
+        server.enqueue(MockResponse().setResponseCode(429).setHeader("X-RateLimit-Remaining", 0).setHeader("X-RateLimit-Reset", reset))
+        val batch = api.limitEvent
+        val started = mutableListOf<String>()
+        val limit = api.checkBatch((1..8).map { "app$it" }, Semaphore(1)) { key ->
+            started.add(key)
+            api.getLatestRelease("owner", key)
+        }
+        assertEquals(listOf("app1"), started)
+        assertEquals(GitHubResult.RateLimited(reset * 1000), limit)
+        assertEquals(reset, api.rateLimitedUntilEpochSec)
+        assertEquals(GitHubResult.RateLimited(reset * 1000), api.getLatestRelease("owner", "manual"))
+        assertEquals(1, server.requestCount)
+
+        server.enqueue(MockResponse().setBody("""{"rate":{"remaining":5000,"reset":1200}}"""))
+        assertTrue(api.getRateLimit("new-token") is GitHubResult.Success)
+        assertEquals(0, api.rateLimit.value?.remaining)
+
+        api.resetRateLimit()
+        assertNull(api.rateLimit.value)
+        assertNull(api.activeLimit())
+        assertFalse(api.canContinueBatch(batch))
+        server.enqueue(MockResponse().setResponseCode(404))
+        assertTrue(api.getLatestRelease("owner", "manual") is GitHubResult.NotFound)
+        assertEquals(3, server.requestCount)
     }
 }

@@ -5,6 +5,13 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class MarkdownParserTest {
+    @Test fun parsePreparesInlineSpansWithoutParsingFencedCode() {
+        val blocks = MarkdownParser.parse("# **更新**\n\n~~~\n**保留原样**\n~~~")
+        assertEquals(listOf(MarkdownInline("更新", setOf(MarkdownStyle.BOLD))), blocks.first().spans)
+        assertEquals(MarkdownBlock.Code("", "**保留原样**"), blocks.last().block)
+        assertTrue(blocks.last().spans.isEmpty())
+    }
+
     @Test fun separatesHeadingsListsTasksQuotesAndFencedCode() {
         val input = "# 版本 2\n#### 修复\n- 第一项\n1. 有序\n- [x] 已完成\n- [ ] 未完成\n> 提示\n> 第二行\n---\n```kotlin\nval value = 3\n```"
         val blocks = MarkdownParser.blocks(input)

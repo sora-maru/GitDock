@@ -8,9 +8,12 @@ plugins {
 
 val signingEnv = listOf("KEYSTORE_PATH", "KEYSTORE_PASSWORD", "KEY_ALIAS", "KEY_PASSWORD")
     .associateWith { providers.environmentVariable(it).orNull }
-val useReleaseKey = signingEnv.values.any { !it.isNullOrBlank() }
-require(!useReleaseKey || signingEnv.values.all { !it.isNullOrBlank() }) {
-    "Release signing requires KEYSTORE_PATH, KEYSTORE_PASSWORD, KEY_ALIAS and KEY_PASSWORD"
+val useReleaseKey = !signingEnv["KEYSTORE_PATH"].isNullOrBlank()
+require(signingEnv.values.all { it.isNullOrBlank() } || signingEnv.values.all { !it.isNullOrBlank() }) {
+    "正式签名需同时配置 KEYSTORE_PATH、KEYSTORE_PASSWORD、KEY_ALIAS 和 KEY_PASSWORD"
+}
+if (useReleaseKey) {
+    require(file(signingEnv.getValue("KEYSTORE_PATH")!!).isFile) { "找不到指定的正式签名文件" }
 }
 
 android {
@@ -38,6 +41,10 @@ android {
     buildTypes {
         release {
             signingConfig = signingConfigs.getByName(if (useReleaseKey) "release" else "debug")
+            buildConfigField("boolean", "TEMPORARY_SIGNING", (!useReleaseKey).toString())
+        }
+        debug {
+            buildConfigField("boolean", "TEMPORARY_SIGNING", "true")
         }
     }
     compileOptions {

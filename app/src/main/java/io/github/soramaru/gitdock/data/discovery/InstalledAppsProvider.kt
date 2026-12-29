@@ -18,6 +18,20 @@ class InstalledAppsProvider(context: Context) {
     private val packages = context.applicationContext.packageManager
 
     @Suppress("DEPRECATION")
+    suspend fun versions(names: Set<String>): Map<String, InstalledAppInfo> = withContext(Dispatchers.IO) {
+        names.mapNotNull { name ->
+            try {
+                val info = if (Build.VERSION.SDK_INT >= 33) {
+                    packages.getPackageInfo(name, PackageManager.PackageInfoFlags.of(0))
+                } else packages.getPackageInfo(name, 0)
+                name to InstalledAppInfo(name, name, info.versionName, PackageInfoCompat.getLongVersionCode(info))
+            } catch (_: PackageManager.NameNotFoundException) {
+                null
+            }
+        }.toMap()
+    }
+
+    @Suppress("DEPRECATION")
     suspend fun list(): List<InstalledAppInfo> = withContext(Dispatchers.IO) {
         val installed: List<PackageInfo> = if (Build.VERSION.SDK_INT >= 33) {
             packages.getInstalledPackages(PackageManager.PackageInfoFlags.of(0))

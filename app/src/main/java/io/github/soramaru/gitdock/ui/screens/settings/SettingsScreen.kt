@@ -27,9 +27,7 @@ import kotlinx.coroutines.launch
 fun SettingsScreen(model: GitDockViewModel, modifier: Modifier = Modifier) {
     val preferences by model.preferences.collectAsStateWithLifecycle()
     val ignored by model.ignored.collectAsStateWithLifecycle(initialValue = emptyList())
-    val rate by model.rateLimit.collectAsStateWithLifecycle()
-    val verified by model.verifiedRateLimit.collectAsStateWithLifecycle()
-    val latest = rate ?: verified
+    val latest by model.rateLimit.collectAsStateWithLifecycle()
     val uri = LocalUriHandler.current
     var mirror by rememberSaveable { mutableStateOf(false) }
     var token by rememberSaveable { mutableStateOf(false) }
@@ -41,7 +39,7 @@ fun SettingsScreen(model: GitDockViewModel, modifier: Modifier = Modifier) {
                 DockCard {
                     GroupTitle("下载源与镜像加速")
                     FilledTonalButton(onClick = { mirror = true }) { Text(MirrorPresets.find(preferences.downloadSourceId).label + " · 更换") }
-                    Hint("仅影响新下载，不会将 GitHub Token 发送给镜像。")
+                    Hint("新下载和重试都会使用当前下载源，不会将 GitHub Token 发送给镜像。")
                 }
             }
             item {
@@ -57,7 +55,7 @@ fun SettingsScreen(model: GitDockViewModel, modifier: Modifier = Modifier) {
                     GroupTitle("自动扫描与检查")
                     Toggle("启动时扫描本机应用", preferences.autoScanOnLaunch) { enabled -> model.settingsAction { setAutoScan(enabled) } }
                     Hint("上次扫描：${FormatUtils.relative(preferences.lastScanAt)}")
-                    Toggle("匹配在线开源索引", preferences.enableOnlineCatalogMatch) { enabled -> model.settingsAction { setOnlineCatalog(enabled) } }
+                    Toggle("匹配在线开源索引", preferences.enableOnlineCatalogMatch) { enabled -> model.setOnlineCatalog(enabled) }
                     Hint("开启后，未命中的包名会逐个发送至 GitLab，查询 F-Droid 公开元数据。")
                     Toggle("启动时检查更新", preferences.autoCheckOnLaunch) { enabled -> model.settingsAction { setAutoCheck(enabled) } }
                     TextButton(onClick = { manageIgnored = true }) { Text("已忽略的应用（${ignored.size}）") }
@@ -85,6 +83,7 @@ fun SettingsScreen(model: GitDockViewModel, modifier: Modifier = Modifier) {
                 DockCard {
                     GroupTitle("关于 GitDock")
                     Hint("版本 ${BuildConfig.VERSION_NAME}（${BuildConfig.VERSION_CODE}）")
+                    if (BuildConfig.TEMPORARY_SIGNING) Hint("临时测试签名，后续版本可能无法覆盖安装。")
                     TextButton(onClick = {
                         runCatching { uri.openUri("https://github.com/sora-maru/GitDock") }.onFailure { model.notice("无法打开 GitHub 链接") }
                     }) { Text("查看开源仓库") }
@@ -140,8 +139,7 @@ private fun TokenDialog(model: GitDockViewModel, initial: String, dismiss: () ->
         checking = true
         scope.launch {
             try {
-                if (token.isNotEmpty()) model.verifyToken(token)
-                model.settingsAction { setToken(token) }
+                model.saveToken(token)
                 dismiss()
             } catch (cancelled: CancellationException) {
                 throw cancelled

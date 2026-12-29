@@ -8,7 +8,7 @@ import androidx.lifecycle.viewmodel.viewModelFactory
 import io.github.soramaru.gitdock.AppContainer
 import io.github.soramaru.gitdock.data.discovery.InstalledAppInfo
 import io.github.soramaru.gitdock.data.download.DownloadStatus
-import io.github.soramaru.gitdock.data.download.MirrorUrlBuilder
+import io.github.soramaru.gitdock.data.local.TrackedRepoEntity
 import io.github.soramaru.gitdock.data.preferences.UserPreferences
 import io.github.soramaru.gitdock.data.preferences.UserPreferencesRepository
 import io.github.soramaru.gitdock.data.remote.ReleaseAsset
@@ -16,6 +16,7 @@ import io.github.soramaru.gitdock.data.repository.RemovedRepo
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -32,19 +33,24 @@ class GitDockViewModel(container: AppContainer) : ViewModel() {
     val refreshing = repository.refreshing
     val ignored = repository.ignoredItems
     val rateLimit = repository.rateLimit
-    val verifiedRateLimit = repository.verifiedRateLimit
     private val noticeChannel = Channel<Notice>(Channel.BUFFERED)
     val notices = noticeChannel.receiveAsFlow()
 
-    init { perform { repository.start { notice(it) } } }
+    init {
+        viewModelScope.launch { repository.messages.collect { notice(it) } }
+        perform { repository.start { notice(it) } }
+    }
+
+    fun refreshInstalledVersions() = perform { repository.refreshInstalledVersions() }
+    fun setOnlineCatalog(enabled: Boolean) = perform { repository.setOnlineCatalog(enabled) }
 
     fun settingsAction(action: suspend UserPreferencesRepository.() -> Unit) = perform { settings.action() }
     fun refresh() = perform { repository.checkAll() }
     fun check(key: String) = perform { repository.check(key) }
     fun scan() = perform {
         val count = repository.scan()
-        notice(if (count == 0) "扫描完成，没有发现新的仓库" else "已添加 $count 个仓库")
-        if (count > 0) repository.checkAll()
+        notice(if (count == 0) "本机扫描完成，没有发现新的仓库" else "本机扫描已添加 $count 个仓库")
+        if (count > 0) repository.checkAll(refreshLocal = false)
     }
     fun repo(key: String) = repository.observe(key)
     fun history(key: String) = repository.releases(key)
@@ -52,7 +58,7 @@ class GitDockViewModel(container: AppContainer) : ViewModel() {
     suspend fun add(input: String, app: InstalledAppInfo?, includePrerelease: Boolean) = repository.add(input, app, includePrerelease)
     fun associate(key: String, app: InstalledAppInfo?) = perform { repository.associate(key, app) }
     suspend fun loadHistory(key: String, force: Boolean) = repository.loadHistory(key, force)
-    suspend fun verifyToken(token: String) = repository.verifyToken(token)
+    suspend fun saveToken(token: String) = repository.saveToken(token)
     fun remove(key: String, ignore: Boolean, onRemoved: () -> Unit) = perform {
         val removed = repository.remove(key, ignore) ?: return@perform
         onRemoved()
@@ -62,11 +68,15 @@ class GitDockViewModel(container: AppContainer) : ViewModel() {
     fun restore(packageName: String) = perform { repository.restoreIgnored(packageName); notice("已恢复，下次扫描时将重新识别") }
     fun clearIgnored() = perform { repository.clearIgnored(); notice("已清空忽略列表") }
 
-    fun download(repoKey: String, tag: String, asset: ReleaseAsset) {
-        val preferences = preferences.value
+    fun download(repo: TrackedRepoEntity, tag: String, asset: ReleaseAsset) = withDownloadSource {
+        downloads.start(repo.repoKey, tag, asset, repo.packageName, it)
+    }
+
+    fun retryDownload(id: String) = withDownloadSource { downloads.retry(id, it) }
+
+    private fun withDownloadSource(action: (UserPreferences) -> Unit) = perform {
         try {
-            val url = MirrorUrlBuilder.build(asset.downloadUrl, preferences.downloadSourceId, preferences.customMirrorPrefix)
-            downloads.start(repoKey, tag, asset, url)
+            action(settings.values.first())
         } catch (failure: IllegalArgumentException) {
             notice(failure.message ?: "下载链接无效")
         }

@@ -10,6 +10,8 @@ import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.RoomDatabase
 import androidx.room.Upsert
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
 
 enum class CheckStatus { IDLE, CHECKING, UPDATE_AVAILABLE, UP_TO_DATE, TRACK_ONLY, NO_RELEASE, ERROR }
@@ -40,6 +42,7 @@ data class TrackedRepoEntity(
     val addedAt: Long = System.currentTimeMillis(),
     val includePrerelease: Boolean = false,
     val autoLink: Boolean = true,
+    val discoveredPackageName: String? = null,
 )
 
 @Entity(tableName = "ignored_discoveries")
@@ -109,7 +112,14 @@ interface ReleaseCacheDao {
     suspend fun delete(key: String)
 }
 
-@Database(entities = [TrackedRepoEntity::class, IgnoredDiscoveryEntity::class, ReleaseCacheEntity::class], version = 1, exportSchema = false)
+internal val migration1To2 = object : Migration(1, 2) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE tracked_repos ADD COLUMN discoveredPackageName TEXT")
+        db.execSQL("UPDATE tracked_repos SET discoveredPackageName = packageName WHERE source = 'AUTO_SCAN' AND autoLink = 1")
+    }
+}
+
+@Database(entities = [TrackedRepoEntity::class, IgnoredDiscoveryEntity::class, ReleaseCacheEntity::class], version = 2, exportSchema = false)
 abstract class GitDockDatabase : RoomDatabase() {
     abstract fun trackedRepos(): TrackedRepoDao
     abstract fun ignoredDiscoveries(): IgnoredDiscoveryDao
