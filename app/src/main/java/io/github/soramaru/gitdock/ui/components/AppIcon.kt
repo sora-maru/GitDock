@@ -26,10 +26,10 @@ private val icons = LruCache<String, ImageBitmap>(72)
 @Composable
 fun AppIcon(name: String, packageName: String?, avatar: String = "", size: Dp = 52.dp) {
     val manager = LocalContext.current.packageManager
-    val bitmap by produceState<ImageBitmap?>(initialValue = null, key1 = packageName) {
-        value = packageName?.let { icons.get(it) }
-        if (packageName != null && value == null) {
-            value = withContext(Dispatchers.IO) {
+    var bitmap by remember(packageName) { mutableStateOf(packageName?.let { icons.get(it) }) }
+    LaunchedEffect(packageName) {
+        if (packageName != null && bitmap == null) {
+            bitmap = withContext(Dispatchers.IO) {
                 runCatching { manager.getApplicationIcon(packageName).toBitmap(144, 144).asImageBitmap() }
                     .getOrNull()?.also { icons.put(packageName, it) }
             }
