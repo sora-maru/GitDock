@@ -1,10 +1,10 @@
-# RepoRadar 项目规格说明书
+# GitDock 项目规格说明书
 
 ## 1. 项目定位
 
 - **平台**：Android APK（Kotlin + Jetpack Compose + Material 3）
-- **本地目录**：`C:\work\RepoRadar`
-- **远程仓库**：`https://github.com/sora-maru/RepoRadar`（公开仓库）
+- **本地目录**：`C:\work\GitDock`
+- **远程仓库**：`https://github.com/sora-maru/GitDock`（公开仓库）
 - **编译方式**：全程使用 GitHub Actions 云端编译（不在本地执行 Gradle / Android SDK 编译）
 
 ## 2. 核心需求清单
@@ -36,7 +36,7 @@
      - 清晰的信息密度：应用图标、仓库标识、本地版本 → 最新版本徽章、快捷更新/日志入口
      - 流畅的动效过渡、底部导航/筛选标签（全部 / 可更新 / 已扫描发现）、空状态与加载骨架屏
 8. **GitHub 公开仓库与云端编译**
-   - 源码托管于公开 GitHub 仓库 `sora-maru/RepoRadar`。
+   - 源码托管于公开 GitHub 仓库 `sora-maru/GitDock`。
    - 配置 GitHub Actions 工作流（`.github/workflows/android-build.yml`），在 push / 手动触发 / tag 发布时自动执行 Kotlin/Android 编译、Lint/测试与 APK 构建，上传 Artifact 并在打 Tag 时自动发布 GitHub Release（附带可安装的签名 APK）。
 
 ## 3. 架构与交付建议（供新会话开展实施）
