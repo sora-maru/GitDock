@@ -60,7 +60,7 @@ object ShizukuInstallerBridge {
                     ShizukuState.PERMISSION_REQUIRED -> error("Shizuku 未授权")
                     ShizukuState.READY -> Unit
                 }
-                val response = withTimeoutOrNull(30_000L) { bindAndInstall(file) } ?: error("Shizuku 安装超时")
+                val response = withTimeoutOrNull(35_000L) { bindAndInstall(file) } ?: error("Shizuku 安装超时，已请求终止远端安装")
                 check(response == "OK") { "Shizuku 安装失败：${response.take(120)}" }
                 Result.success(Unit)
             } catch (cancelled: CancellationException) {
