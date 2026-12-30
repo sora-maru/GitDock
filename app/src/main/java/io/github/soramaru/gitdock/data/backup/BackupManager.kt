@@ -178,7 +178,7 @@ class BackupManager(
             val input = checkNotNull(documents.openInputStream(uri)) { "无法打开备份文件" }
             val raw = input.source().buffer().use { source ->
                 require(!source.request(5L * 1024 * 1024 + 1)) { "备份文件过大" }
-                source.readUtf8().removePrefix("﻿")
+                source.readUtf8().removePrefix("\uFEFF")
             }
             val parsed = parseImportJson(raw)
             val summary = merge(parsed)
