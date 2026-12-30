@@ -32,6 +32,7 @@ class AppDiscoveryEngine(
     suspend fun installedApps(): List<InstalledAppInfo> = installed.list()
 
     suspend fun versions(names: Set<String>) = installed.versions(names)
+    suspend fun lookupInstalled(packageName: String) = installed.lookupInstalled(packageName)
 
     suspend fun discoverLocal(ignored: Set<String>): DiscoveryResult = withContext(Dispatchers.IO) {
         val apps = installedApps()

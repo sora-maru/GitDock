@@ -18,6 +18,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.soramaru.gitdock.data.download.DownloadStatus
 import io.github.soramaru.gitdock.data.download.DownloadTask
 import io.github.soramaru.gitdock.data.download.MirrorPresets
+import io.github.soramaru.gitdock.data.preferences.InstallMode
 import io.github.soramaru.gitdock.domain.FormatUtils
 import io.github.soramaru.gitdock.ui.GitDockViewModel
 
@@ -47,11 +48,21 @@ fun DownloadAction(item: DownloadTask?, model: GitDockViewModel, onStart: (() ->
                 DownloadProgress(status)
                 TextButton(onClick = { item?.let { model.downloads.cancel(it.id) } }) { Text("取消下载") }
             }
-            is DownloadStatus.Completed -> FilledTonalButton(onClick = {
-                val activity = context as? Activity
-                if (activity == null) model.notice("无法打开系统安装器")
-                else item?.let { model.installDownload(activity, status, it.repoKey) }
-            }) { Text("安装 APK") }
+            is DownloadStatus.Completed -> {
+                val preferences by model.preferences.collectAsStateWithLifecycle()
+                val installing by model.installing.collectAsStateWithLifecycle()
+                FilledTonalButton(enabled = installing == null, onClick = {
+                    val activity = context as? Activity
+                    if (activity == null) model.notice("无法打开系统安装器")
+                    else item?.let { model.installDownload(activity, status, it.repoKey) }
+                }) {
+                    Text(when {
+                        installing == status.filePath -> "正在安装…"
+                        preferences.installMode == InstallMode.SHIZUKU -> "通过 Shizuku 安装"
+                        else -> "安装 APK"
+                    })
+                }
+            }
             is DownloadStatus.Failed, DownloadStatus.Cancelled -> {
                 Hint((status as? DownloadStatus.Failed)?.error ?: "下载已取消")
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

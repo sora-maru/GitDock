@@ -5,6 +5,33 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class MarkdownParserTest {
+    @Test fun parsesTablesWithAlignmentAndEscapedPipes() {
+        val input = "说明\n| 名称 | 版本 |\n|:---|---:|\n| Git\\|Dock | v2 |\n\n结束"
+        val result = MarkdownParser.parse(input)
+        assertEquals(3, result.size)
+        assertEquals(MarkdownBlock.Table(listOf("名称", "版本"), listOf(listOf("Git|Dock", "v2"))), result[1].block)
+        assertTrue(MarkdownParser.blocks("| a | b |\n|---|").single() is MarkdownBlock.Paragraph)
+    }
+
+    @Test fun recognizesStandaloneAndInlineImagesButRejectsLocalFiles() {
+        val url = "https://example.org/demo.png"
+        val blocks = MarkdownParser.parse("![截图]($url)\n说明 ![图标]($url) 后文")
+        assertEquals(MarkdownBlock.Image("截图", url), blocks.first().block)
+        assertEquals(MarkdownInline("图标", imageUrl = url), blocks.last().spans.single { it.imageUrl != null })
+        assertTrue(MarkdownParser.inline("![本机](file:///demo.png)").none { it.imageUrl != null })
+    }
+
+    @Test fun linksOnlyStandaloneReferencesInPlainTextWithRepositoryContext() {
+        val input = "修复 #123、**#45** `#7` [#8](https://example.org/#9) https://example.org/#10 abc#11 #12abc \\#13\n~~~\n#14\n~~~"
+        val blocks = MarkdownParser.parse(input, repoKey = "owner/repo")
+        assertEquals(listOf("https://github.com/owner/repo/issues/123", "https://github.com/owner/repo/issues/45",
+            "https://example.org/#9", "https://example.org/#10"), blocks.first().spans.mapNotNull { it.url })
+        assertNull(blocks.first().spans.single { MarkdownStyle.CODE in it.styles }.url)
+        assertTrue(blocks.last().spans.isEmpty())
+        assertNull(MarkdownParser.parse("#123").single().spans.single().url)
+        assertTrue(MarkdownParser.inline("[see #12](../notes#12)", "owner/repo").none { it.url != null })
+    }
+
     @Test fun parsePreparesInlineSpansWithoutParsingFencedCode() {
         val blocks = MarkdownParser.parse("# **更新**\n\n~~~\n**保留原样**\n~~~")
         assertEquals(listOf(MarkdownInline("更新", setOf(MarkdownStyle.BOLD))), blocks.first().spans)

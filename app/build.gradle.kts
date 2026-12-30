@@ -55,6 +55,7 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     buildFeatures {
+        aidl = true
         compose = true
         buildConfig = true
     }
@@ -90,6 +91,9 @@ dependencies {
     implementation(libs.room.ktx)
     ksp(libs.room.compiler)
     implementation(libs.androidx.datastore)
+    implementation(libs.androidx.work)
+    implementation(libs.shizuku.api)
+    implementation(libs.shizuku.provider)
     implementation(libs.okhttp.client)
     implementation(libs.jsoup)
     implementation(libs.serialization.json)

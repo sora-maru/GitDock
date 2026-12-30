@@ -115,7 +115,7 @@ fun RepoDetailScreen(key: String, model: GitDockViewModel, onBack: () -> Unit, m
                         if (releaseTag != null) {
                             Text(releaseName?.takeIf { it.isNotBlank() } ?: releaseTag, style = MaterialTheme.typography.titleMedium)
                             Hint("发布时间：${FormatUtils.date(releaseDate)}")
-                            if (releaseBody.isNullOrBlank()) Hint("这个版本没有更新说明。") else MarkdownContent(releaseBody)
+                            if (releaseBody.isNullOrBlank()) Hint("这个版本没有更新说明。") else MarkdownContent(releaseBody, item.repoKey)
                         } else Hint("暂无可查看的发布版本。")
                     }
                 }

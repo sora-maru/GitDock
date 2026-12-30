@@ -17,9 +17,14 @@ data class InstalledAppInfo(val packageName: String, val appName: String, val ve
 class InstalledAppsProvider(context: Context) {
     private val packages = context.applicationContext.packageManager
 
+    suspend fun lookupInstalled(packageName: String): InstalledAppInfo? = versions(setOf(packageName))[packageName]
+
     @Suppress("DEPRECATION")
     suspend fun versions(names: Set<String>): Map<String, InstalledAppInfo> = withContext(Dispatchers.IO) {
         names.mapNotNull { name ->
+            if (name == BuildConfig.APPLICATION_ID) {
+                return@mapNotNull name to InstalledAppInfo(name, "GitDock", BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE.toLong())
+            }
             try {
                 val info = if (Build.VERSION.SDK_INT >= 33) {
                     packages.getPackageInfo(name, PackageManager.PackageInfoFlags.of(0))

@@ -15,10 +15,13 @@ import io.github.soramaru.gitdock.data.local.MIGRATION_2_3
 import io.github.soramaru.gitdock.data.preferences.UserPreferencesRepository
 import io.github.soramaru.gitdock.data.remote.GitHubApiClient
 import io.github.soramaru.gitdock.data.repository.GitDockRepository
+import io.github.soramaru.gitdock.data.worker.UpdateScheduler
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
 
@@ -44,5 +47,11 @@ class AppContainer(application: Application) {
 
     init {
         scope.launch(Dispatchers.IO) { preferences.migrateLegacyTokenIfNeeded() }
+        scope.launch {
+            preferences.values.map { it.backgroundCheckIntervalHours to it.backgroundCheckWifiOnly }
+                .distinctUntilChanged().collect { (hours, wifiOnly) ->
+                    UpdateScheduler.sync(application, hours, wifiOnly)
+                }
+        }
     }
 }

@@ -8,22 +8,26 @@ sealed interface MarkdownBlock {
     data class Item(val marker: String, val text: String, val checked: Boolean? = null) : MarkdownBlock
     data class Code(val language: String, val text: String) : MarkdownBlock
     data class Quote(val text: String) : MarkdownBlock
+    data class Image(val alt: String, val url: String) : MarkdownBlock
+    data class Table(val header: List<String>, val rows: List<List<String>>) : MarkdownBlock
     data object Rule : MarkdownBlock
 }
 
 enum class MarkdownStyle { BOLD, ITALIC, STRIKE, CODE }
-data class MarkdownInline(val text: String, val styles: Set<MarkdownStyle> = emptySet(), val url: String? = null)
+data class MarkdownInline(
+    val text: String, val styles: Set<MarkdownStyle> = emptySet(), val url: String? = null, val imageUrl: String? = null,
+)
 
 data class ParsedMarkdownBlock(val block: MarkdownBlock, val spans: List<MarkdownInline>)
 
 object MarkdownParser {
-    fun parse(markdown: String): List<ParsedMarkdownBlock> = blocks(markdown).map { block ->
+    fun parse(markdown: String, repoKey: String? = null): List<ParsedMarkdownBlock> = blocks(markdown).map { block ->
         val spans = when (block) {
-            is MarkdownBlock.Heading -> this.inline(block.text)
-            is MarkdownBlock.Paragraph -> this.inline(block.text)
-            is MarkdownBlock.Item -> this.inline(block.text)
-            is MarkdownBlock.Quote -> this.inline(block.text)
-            is MarkdownBlock.Code, MarkdownBlock.Rule -> emptyList()
+            is MarkdownBlock.Heading -> this.inline(block.text, repoKey)
+            is MarkdownBlock.Paragraph -> this.inline(block.text, repoKey)
+            is MarkdownBlock.Item -> this.inline(block.text, repoKey)
+            is MarkdownBlock.Quote -> this.inline(block.text, repoKey)
+            is MarkdownBlock.Code, is MarkdownBlock.Table, is MarkdownBlock.Image, MarkdownBlock.Rule -> emptyList()
         }
         ParsedMarkdownBlock(block, spans)
     }
@@ -37,6 +41,12 @@ object MarkdownParser {
     private val autolink = Regex("^<(https?://[^ <>]+)>", RegexOption.IGNORE_CASE)
     private val bareLink = Regex("^https?://[^\\s<>]+", RegexOption.IGNORE_CASE)
     private val markers = listOf("***", "___", "**", "__", "~~", "*", "_")
+    private val divider = Regex(":?-{3,}:?")
+    private val cellBoundary = Regex("""(?<!\\)\|""")
+    private val issue = Regex("""(?<![\p{L}\p{N}_/#])#([0-9]+)(?![\p{L}\p{N}_])""")
+
+    private fun cells(line: String) = line.trim().removePrefix("|").removeSuffix("|")
+        .split(cellBoundary).map { it.trim().replace("\\|", "|") }
 
     fun blocks(markdown: String): List<MarkdownBlock> = buildList {
         val lines = markdown.lines()
@@ -51,6 +61,9 @@ object MarkdownParser {
             val opening = fence.matchEntire(line)
             val title = heading.matchEntire(line)
             val item = list.matchEntire(line)
+            val image = if (line.trimStart().startsWith("![")) link.matchEntire(line.trim()) else null
+            val separator = lines.getOrNull(index)?.takeIf { '|' in line && '|' in it && '-' in it }
+                ?.let(::cells)?.takeIf { parts -> parts.size <= 64 && parts.all { divider.matches(it) } }
             when {
                 line.isBlank() -> flush()
                 opening != null -> {
@@ -64,6 +77,19 @@ object MarkdownParser {
                         body += next
                     }
                     add(MarkdownBlock.Code(opening.groupValues[2], body.joinToString("\n")))
+                }
+                image != null && safeUrl(image.groupValues[3]) -> {
+                    flush()
+                    add(MarkdownBlock.Image(image.groupValues[2], image.groupValues[3]))
+                }
+                separator != null && cells(line).size == separator.size -> {
+                    flush()
+                    index++
+                    val rows = mutableListOf<List<String>>()
+                    while (index < lines.size && '|' in lines[index]) {
+                        rows += cells(lines[index++]).take(separator.size)
+                    }
+                    add(MarkdownBlock.Table(cells(line), rows))
                 }
                 title != null -> {
                     flush()
@@ -92,9 +118,14 @@ object MarkdownParser {
         flush()
     }
 
-    fun inline(text: String): List<MarkdownInline> = buildList { split(text, emptySet(), null, 0) }
+    fun inline(text: String, repoKey: String? = null): List<MarkdownInline> = buildList {
+        val base = repoKey?.let { GitHubUrlParser.parse(it)?.url }
+        split(text, emptySet(), null, 0, base)
+    }
 
-    private fun MutableList<MarkdownInline>.split(text: String, styles: Set<MarkdownStyle>, url: String?, depth: Int) {
+    private fun MutableList<MarkdownInline>.split(
+        text: String, styles: Set<MarkdownStyle>, url: String?, depth: Int, base: String?,
+    ) {
         if (depth > 8) { add(MarkdownInline(text, styles, url)); return }
         var index = 0
         val plain = StringBuilder()
@@ -118,6 +149,15 @@ object MarkdownParser {
                     continue
                 }
             }
+            if (char == '#' && url == null && base != null) {
+                val reference = issue.matchAt(text, index)
+                if (reference != null) {
+                    flush()
+                    add(MarkdownInline(reference.value, styles, "$base/issues/${reference.groupValues[1]}"))
+                    index += reference.value.length
+                    continue
+                }
+            }
             if (url == null && (char == '[' || char == '!' || char == '<' || char == 'h' || char == 'H')) {
                 val tail = text.substring(index)
                 val named = if (char == '[' || char == '!') link.find(tail) else null
@@ -127,8 +167,17 @@ object MarkdownParser {
                 if (target != null && safeUrl(target)) {
                     flush()
                     val label = named?.groupValues?.get(2)?.ifBlank { target } ?: target
-                    if (named != null) split(label, styles, target, depth + 1) else add(MarkdownInline(label, styles, target))
+                    when {
+                        named == null -> add(MarkdownInline(label, styles, target))
+                        named.groupValues[1] == "!" -> add(MarkdownInline(named.groupValues[2], styles, imageUrl = target))
+                        else -> split(label, styles, target, depth + 1, null)
+                    }
                     index += named?.value?.length ?: auto?.value?.length ?: target.length
+                    continue
+                }
+                if (named != null) {
+                    plain.append(named.value)
+                    index += named.value.length
                     continue
                 }
             }
@@ -142,7 +191,7 @@ object MarkdownParser {
                     "~~" -> setOf(MarkdownStyle.STRIKE)
                     else -> setOf(MarkdownStyle.ITALIC)
                 }
-                split(text.substring(index + marker.length, end), styles + extra, url, depth + 1)
+                split(text.substring(index + marker.length, end), styles + extra, url, depth + 1, base)
                 index = end + marker.length
             } else {
                 plain.append(char)

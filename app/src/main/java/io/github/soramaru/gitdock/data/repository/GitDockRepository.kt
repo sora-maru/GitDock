@@ -1,6 +1,7 @@
 package io.github.soramaru.gitdock.data.repository
 
 import androidx.room.withTransaction
+import io.github.soramaru.gitdock.BuildConfig
 import io.github.soramaru.gitdock.data.discovery.AppDiscoveryEngine
 import io.github.soramaru.gitdock.data.discovery.DiscoveryMatch
 import io.github.soramaru.gitdock.data.discovery.InstalledAppInfo
@@ -42,6 +43,9 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 
 data class RemovedRepo(val repo: TrackedRepoEntity, val ignoredPackage: String?)
+
+val gitDockRepo = RepoCoordinates("sora-maru", "GitDock")
+data class SelfUpdate(val tag: String, val available: Boolean)
 
 internal fun TrackedRepoEntity.ignoreTarget(ignore: Boolean): String? =
     if (ignore && source == RepoSource.AUTO_SCAN) discoveredPackageName ?: packageName else null
@@ -154,7 +158,9 @@ class GitDockRepository(
         try {
             onlineJob.cancel()
             val result = discovery.discoverLocal(ignored.getAll().map { it.packageName }.toSet())
-            val added = saveMatches(result.matches, result.installed.associateBy { it.packageName })
+            val versions = result.installed.associateBy { it.packageName }.toMutableMap()
+            discovery.lookupInstalled(BuildConfig.APPLICATION_ID)?.let { versions[it.packageName] = it }
+            val added = saveMatches(result.matches, versions)
             preferences.setLastScanAt(System.currentTimeMillis())
             if (result.unmatched.isNotEmpty() && preferences.values.first().enableOnlineCatalogMatch) {
                 onlineJob.start {
@@ -238,6 +244,28 @@ class GitDockRepository(
         if (repo != updated) tracked.save(updated)
     }
 
+    suspend fun checkSelfUpdate(): SelfUpdate? {
+        val token = preferences.values.first().githubToken
+        val result = permits.withPermit { api.getLatestRelease(gitDockRepo.owner, gitDockRepo.repo, token = token) }
+        if (result is GitHubResult.NotFound) return null
+        val tag = requireSuccess(result).tagName
+        val order = VersionComparator.compare(tag, BuildConfig.VERSION_NAME) ?: error("无法比较 GitDock 版本：$tag")
+        return SelfUpdate(tag, order > 0)
+    }
+
+    suspend fun trackSelf(): String {
+        val app = checkNotNull(discovery.lookupInstalled(BuildConfig.APPLICATION_ID))
+        val key = gitDockRepo.key
+        database.withTransaction {
+            val repo = tracked.get(key) ?: TrackedRepoEntity(key, gitDockRepo.owner, gitDockRepo.repo, app.appName,
+                avatarUrl = "https://github.com/${gitDockRepo.owner}.png", source = RepoSource.MANUAL)
+            tracked.save(repo.withInstalledVersion(app))
+            ignored.delete(app.packageName)
+        }
+        check(key)
+        return key
+    }
+
     suspend fun add(input: String, app: InstalledAppInfo?, includePrerelease: Boolean): String {
         val parsed = GitHubUrlParser.parse(input) ?: error("请输入有效的 GitHub 仓库链接或 owner/repo")
         if (tracked.get(parsed.key) != null) error("此仓库已在追踪列表中")
@@ -283,6 +311,11 @@ class GitDockRepository(
         tracked.insert(item.repo)
         item.ignoredPackage?.let { ignored.delete(it) }
         Unit
+    }
+
+    suspend fun refreshAll(): List<TrackedRepoEntity> {
+        checkAll()
+        return tracked.getAll()
     }
 
     suspend fun checkAll(refreshLocal: Boolean = true) = bulkLock.withLock {

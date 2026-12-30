@@ -1,15 +1,19 @@
 package io.github.soramaru.gitdock.ui.screens.apps
 
+import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.*
@@ -27,6 +31,7 @@ import io.github.soramaru.gitdock.data.local.CheckStatus
 import io.github.soramaru.gitdock.data.local.RepoSource
 import io.github.soramaru.gitdock.data.local.TrackedRepoEntity
 import io.github.soramaru.gitdock.data.repository.decodeAssets
+import io.github.soramaru.gitdock.domain.FormatUtils
 import io.github.soramaru.gitdock.ui.GitDockViewModel
 import io.github.soramaru.gitdock.ui.components.*
 
@@ -43,14 +48,31 @@ enum class RepoFilter(val label: String) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun AppsScreen(model: GitDockViewModel, onOpen: (String) -> Unit, modifier: Modifier = Modifier) {
+fun AppsScreen(
+    model: GitDockViewModel, onOpen: (String) -> Unit, showUpdates: Boolean, onHandled: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
     val repos by model.repos.collectAsStateWithLifecycle()
+    val preferences by model.preferences.collectAsStateWithLifecycle()
+    val counts = remember(repos) { RepoFilter.entries.associateWith { repos.count(it::matches) } }
+    val updates = counts.getValue(RepoFilter.UPDATE)
+    val listState = rememberLazyListState()
     val scanning by model.scanning.collectAsStateWithLifecycle()
     val refreshing by model.refreshing.collectAsStateWithLifecycle()
     var add by rememberSaveable { mutableStateOf(false) }
     var searchOpen by rememberSaveable { mutableStateOf(false) }
     var query by rememberSaveable { mutableStateOf("") }
     var filter by rememberSaveable { mutableStateOf(RepoFilter.ALL) }
+    LaunchedEffect(showUpdates) {
+        if (showUpdates) {
+            filter = RepoFilter.UPDATE
+            query = ""
+            searchOpen = false
+            add = false
+            listState.scrollToItem(0)
+            onHandled()
+        }
+    }
     val visible = remember(repos, filter, query) {
         repos.filter { repo -> filter.matches(repo) && listOf(repo.repoKey, repo.displayName, repo.packageName.orEmpty()).any { it.contains(query.trim(), true) } }
     }
@@ -67,15 +89,21 @@ fun AppsScreen(model: GitDockViewModel, onOpen: (String) -> Unit, modifier: Modi
             ExtendedFloatingActionButton(onClick = { add = true }, icon = { Icon(Icons.Default.Add, null) }, text = { Text("添加仓库") })
         }) { padding ->
         PullToRefreshBox(isRefreshing = refreshing, onRefresh = { model.refresh() }, modifier = Modifier.padding(padding).fillMaxSize()) {
-            LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 94.dp),
+            LazyColumn(Modifier.fillMaxSize(), state = listState, contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 94.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 item {
                     Surface(shape = RoundedCornerShape(28.dp), color = MaterialTheme.colorScheme.primaryContainer) {
-                        Column(Modifier.fillMaxWidth().padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Column(Modifier.fillMaxWidth().animateContentSize().padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                             Text("船坞总览", style = MaterialTheme.typography.titleMedium)
+                            Text("上次扫描：${FormatUtils.relative(preferences.lastScanAt)}", style = MaterialTheme.typography.bodySmall)
                             Row(horizontalArrangement = Arrangement.spacedBy(26.dp)) {
-                                DockMetric(repos.count { it.checkStatus == CheckStatus.UPDATE_AVAILABLE }, "可更新")
+                                DockMetric(updates, "可更新")
                                 DockMetric(repos.size, "追踪仓库")
+                            }
+                            if (updates > 0) {
+                                Button(onClick = { model.updateAll() }, enabled = !refreshing, modifier = Modifier.fillMaxWidth()) {
+                                    Text("全部更新（$updates）")
+                                }
                             }
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 FilledTonalButton(onClick = { model.scan() }, enabled = !scanning) {
@@ -94,7 +122,9 @@ fun AppsScreen(model: GitDockViewModel, onOpen: (String) -> Unit, modifier: Modi
                 }
                 item {
                     Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        RepoFilter.entries.forEach { value -> FilterChip(filter == value, { filter = value }, { Text(value.label) }) }
+                        RepoFilter.entries.forEach { value ->
+                            FilterChip(filter == value, { filter = value }, { Text("${value.label} (${counts.getValue(value)})") })
+                        }
                     }
                 }
                 if (visible.isEmpty()) {
@@ -128,7 +158,7 @@ private fun RepoCard(repo: TrackedRepoEntity, model: GitDockViewModel, onOpen: (
     val tag = repo.latestTagName
     val task = if (choice != null && tag != null) tasks[model.downloads.taskId(repo.repoKey, tag, choice.asset)] else null
     Surface(onClick = onOpen, shape = RoundedCornerShape(24.dp), color = MaterialTheme.colorScheme.surfaceContainer) {
-        Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Column(Modifier.fillMaxWidth().animateContentSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 AppIcon(repo.displayName, repo.packageName, repo.avatarUrl)
                 Column(Modifier.weight(1f)) {
@@ -136,12 +166,43 @@ private fun RepoCard(repo: TrackedRepoEntity, model: GitDockViewModel, onOpen: (
                     Hint("${repo.owner}/${repo.repo}")
                 }
                 Hint(if (repo.source == RepoSource.AUTO_SCAN) "自动发现" else "手动添加")
+                RepoMenu(repo, model)
             }
             StatusBadge(repo)
             repo.lastError?.let { Hint(it) }
             if (choice != null && tag != null && (repo.checkStatus == CheckStatus.UPDATE_AVAILABLE || task != null)) {
                 DownloadAction(task, model) { model.download(repo, tag, choice.asset) }
             }
+            Hint("上次检查：${FormatUtils.relative(repo.lastCheckedAt)}")
         }
     }
+}
+
+@Composable
+private fun RepoMenu(repo: TrackedRepoEntity, model: GitDockViewModel) {
+    var expanded by remember { mutableStateOf(false) }
+    var log by remember { mutableStateOf(false) }
+    Box {
+        IconButton(onClick = { expanded = true }) { Icon(Icons.Default.MoreVert, "更多操作") }
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            DropdownMenuItem(text = { Text("检查更新") }, enabled = repo.checkStatus != CheckStatus.CHECKING,
+                onClick = { expanded = false; model.check(repo.repoKey) })
+            DropdownMenuItem(text = { Text("查看更新日志") }, onClick = { expanded = false; log = true })
+            DropdownMenuItem(text = { Text("移除追踪") }, onClick = {
+                expanded = false
+                model.remove(repo.repoKey, false) {}
+            })
+            if (repo.source == RepoSource.AUTO_SCAN) {
+                DropdownMenuItem(text = { Text("移除并忽略") }, onClick = {
+                    expanded = false
+                    model.remove(repo.repoKey, true) {}
+                })
+            }
+        }
+    }
+    if (log) AlertDialog(onDismissRequest = { log = false }, title = { Text("${repo.displayName} · 更新日志") }, text = {
+        Column(Modifier.verticalScroll(rememberScrollState())) {
+            MarkdownContent(repo.latestReleaseBody?.takeIf { it.isNotBlank() } ?: "暂无更新说明。", repo.repoKey)
+        }
+    }, confirmButton = { TextButton(onClick = { log = false }) { Text("关闭") } })
 }

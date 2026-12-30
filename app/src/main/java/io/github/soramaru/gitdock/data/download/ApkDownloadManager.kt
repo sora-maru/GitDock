@@ -7,7 +7,11 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Environment
 import android.provider.Settings
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import io.github.soramaru.gitdock.data.notification.NotificationHelper
+import io.github.soramaru.gitdock.data.install.ShizukuInstallerBridge
+import io.github.soramaru.gitdock.data.preferences.InstallMode
 import io.github.soramaru.gitdock.data.preferences.UserPreferences
 import io.github.soramaru.gitdock.data.remote.ReleaseAsset
 import io.github.soramaru.gitdock.data.remote.consume
@@ -166,6 +170,7 @@ class ApkDownloadManager(context: Context, private val http: OkHttpClient, priva
             }
             jobs.remove(id, job)
         }
+        runCatching { ContextCompat.startForegroundService(app, Intent(app, ApkDownloadService::class.java)) }
         job.start()
     }
 
@@ -204,6 +209,7 @@ class ApkDownloadManager(context: Context, private val http: OkHttpClient, priva
                 if (!part.renameTo(destination)) throw DownloadFailure("无法保存 APK，请删除旧文件后重试")
                 publish(task.copy(status = DownloadStatus.Completed(destination.absolutePath, size, actual)))
             }
+            NotificationHelper.completed(app, task.id, task.filename)
         } finally {
             part.delete()
         }
@@ -283,7 +289,10 @@ class ApkDownloadManager(context: Context, private val http: OkHttpClient, priva
         throw DownloadFailure("无法写入 APK，请检查可用存储空间")
     }
 
-    suspend fun install(activity: Activity, completed: DownloadStatus.Completed, expectedPackageName: String?): String? {
+    suspend fun install(
+        activity: Activity, completed: DownloadStatus.Completed, expectedPackageName: String?,
+        mode: InstallMode, onInstalled: suspend () -> Unit,
+    ): String? {
         val file = File(completed.filePath)
         val error = withContext(Dispatchers.IO) {
             if (!file.isFile) "APK 文件已不存在，请重新下载"
@@ -294,6 +303,20 @@ class ApkDownloadManager(context: Context, private val http: OkHttpClient, priva
             }
         }
         if (error != null) return error
+        if (mode == InstallMode.SHIZUKU) {
+            val result = ShizukuInstallerBridge.install(file)
+            if (result.isSuccess) {
+                onInstalled()
+                return null
+            }
+            val reason = result.exceptionOrNull()?.message?.takeIf { it.startsWith("Shizuku ") } ?: "Shizuku 安装失败"
+            val system = installWithSystem(activity, file)
+            return "$reason，已切换到系统安装器" + (system?.let { "：$it" } ?: "")
+        }
+        return installWithSystem(activity, file)
+    }
+
+    private fun installWithSystem(activity: Activity, file: File): String? {
         return try {
             if (!app.packageManager.canRequestPackageInstalls()) {
                 activity.startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${app.packageName}")))

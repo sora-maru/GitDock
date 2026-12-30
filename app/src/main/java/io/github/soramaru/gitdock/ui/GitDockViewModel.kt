@@ -2,6 +2,7 @@ package io.github.soramaru.gitdock.ui
 
 import android.app.Activity
 import android.net.Uri
+import android.os.Build
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
@@ -11,12 +12,14 @@ import io.github.soramaru.gitdock.AppContainer
 import io.github.soramaru.gitdock.data.discovery.InstalledAppInfo
 import io.github.soramaru.gitdock.data.download.DownloadStatus
 import io.github.soramaru.gitdock.data.download.MirrorProbeResult
+import io.github.soramaru.gitdock.data.download.selectBatchUpdates
 import io.github.soramaru.gitdock.data.local.TrackedRepoEntity
 import io.github.soramaru.gitdock.data.preferences.UserPreferences
 import io.github.soramaru.gitdock.data.preferences.UserPreferencesRepository
 import io.github.soramaru.gitdock.data.remote.ReleaseAsset
 import io.github.soramaru.gitdock.data.repository.RemovedRepo
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -25,6 +28,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 data class Notice(val message: String, val undo: RemovedRepo? = null)
 
@@ -35,6 +39,10 @@ class GitDockViewModel(container: AppContainer) : ViewModel() {
     private val backup = container.backup
     private val mirrorHealth = container.mirrorHealth
     val downloads = container.downloads
+    private val installingState = MutableStateFlow<String?>(null)
+    val installing = installingState.asStateFlow()
+    private val selfUpdateState = MutableStateFlow<String?>(null)
+    val selfUpdate = selfUpdateState.asStateFlow()
     val catalogCount = catalogs.count
     private val updatingCatalogState = MutableStateFlow(false)
     val updatingCatalog = updatingCatalogState.asStateFlow()
@@ -101,6 +109,26 @@ class GitDockViewModel(container: AppContainer) : ViewModel() {
     }
 
     fun refreshInstalledVersions() = perform { repository.refreshInstalledVersions() }
+    fun checkSelfUpdate() = perform {
+        selfUpdateState.value = null
+        try {
+            val update = repository.checkSelfUpdate()
+            when {
+                update == null -> notice("GitDock 暂无正式发布版本")
+                update.available -> {
+                    selfUpdateState.value = update.tag
+                    notice("发现 GitDock 新版本 ${update.tag}，加入追踪即可下载")
+                }
+                else -> notice("GitDock 已是最新版本")
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: IllegalStateException) {
+            notice(failure.message ?: "检查 GitDock 更新失败")
+        }
+    }
+
+    suspend fun trackSelf() = repository.trackSelf()
     fun setOnlineCatalog(enabled: Boolean) = perform { repository.setOnlineCatalog(enabled) }
 
     fun settingsAction(action: suspend UserPreferencesRepository.() -> Unit) = perform { settings.action() }
@@ -131,6 +159,37 @@ class GitDockViewModel(container: AppContainer) : ViewModel() {
         downloads.start(repo.repoKey, tag, asset, repo.packageName, it)
     }
 
+    fun updateAll() = perform {
+        val snapshot = repos.value
+        val selection = withContext(Dispatchers.Default) {
+            selectBatchUpdates(snapshot, Build.SUPPORTED_ABIS.toList())
+        }
+        val preferences = settings.values.first()
+        var queued = 0
+        var existing = 0
+        var invalid = 0
+        for ((repo, tag, asset) in selection.downloads) {
+            try {
+                val id = downloads.taskId(repo.repoKey, tag, asset)
+                when (downloads.tasks.value[id]?.status) {
+                    DownloadStatus.Queued, is DownloadStatus.Downloading, is DownloadStatus.Completed -> existing++
+                    else -> {
+                        downloads.start(repo.repoKey, tag, asset, repo.packageName, preferences)
+                        queued++
+                    }
+                }
+            } catch (_: IllegalArgumentException) {
+                invalid++
+            }
+        }
+        notice(buildString {
+            append("已加入下载队列 $queued 项")
+            if (selection.skipped > 0) append("，跳过 ${selection.skipped} 项无兼容 APK")
+            if (existing > 0) append("，$existing 项已下载或在队列中")
+            if (invalid > 0) append("，$invalid 项下载链接或镜像无效")
+        })
+    }
+
     fun retryDownload(id: String) = withDownloadSource { downloads.retry(id, it) }
 
     fun retryDownloadFrom(id: String, source: String, prefix: String?) = withDownloadSource { current ->
@@ -138,8 +197,16 @@ class GitDockViewModel(container: AppContainer) : ViewModel() {
     }
 
     fun installDownload(activity: Activity, status: DownloadStatus.Completed, repoKey: String) = perform {
-        val expected = repository.observe(repoKey).first()?.packageName
-        downloads.install(activity, status, expected)?.let(::notice)
+        if (!installingState.compareAndSet(null, status.filePath)) return@perform
+        try {
+            val expected = repository.observe(repoKey).first()?.packageName
+            downloads.install(activity, status, expected, settings.values.first().installMode) {
+                notice("已通过 Shizuku 安装完成")
+                repository.refreshInstalledVersions()
+            }?.let(::notice)
+        } finally {
+            installingState.value = null
+        }
     }
 
     private fun withDownloadSource(action: (UserPreferences) -> Unit) = perform {

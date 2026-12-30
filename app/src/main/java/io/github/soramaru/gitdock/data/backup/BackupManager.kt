@@ -12,6 +12,7 @@ import io.github.soramaru.gitdock.data.local.IgnoredDiscoveryEntity
 import io.github.soramaru.gitdock.data.local.RepoSource
 import io.github.soramaru.gitdock.data.local.TrackedRepoEntity
 import io.github.soramaru.gitdock.data.preferences.ThemeMode
+import io.github.soramaru.gitdock.data.preferences.InstallMode
 import io.github.soramaru.gitdock.data.preferences.UserPreferences
 import io.github.soramaru.gitdock.data.preferences.UserPreferencesRepository
 import io.github.soramaru.gitdock.data.repository.resolvedStatus
@@ -67,17 +68,23 @@ data class BackupPreferences(
     val autoScanOnLaunch: Boolean = true,
     val autoCheckOnLaunch: Boolean = true,
     val enableOnlineCatalogMatch: Boolean = true,
+    val backgroundCheckIntervalHours: Int = 0,
+    val backgroundCheckWifiOnly: Boolean = true,
+    val installMode: InstallMode = InstallMode.SYSTEM,
 ) {
     internal fun toSettings(): UserPreferences = UserPreferences(
         downloadSourceId = downloadSourceId, customMirrorPrefix = customMirrorPrefix, autoMirrorFallback = autoMirrorFallback,
         themeMode = themeMode, dynamicColor = dynamicColor, autoScanOnLaunch = autoScanOnLaunch,
         autoCheckOnLaunch = autoCheckOnLaunch, enableOnlineCatalogMatch = enableOnlineCatalogMatch,
+        backgroundCheckIntervalHours = backgroundCheckIntervalHours, backgroundCheckWifiOnly = backgroundCheckWifiOnly,
+        installMode = installMode,
     )
 
     companion object {
         internal fun from(settings: UserPreferences) = BackupPreferences(
             settings.downloadSourceId, settings.customMirrorPrefix, settings.autoMirrorFallback, settings.themeMode,
             settings.dynamicColor, settings.autoScanOnLaunch, settings.autoCheckOnLaunch, settings.enableOnlineCatalogMatch,
+            settings.backgroundCheckIntervalHours, settings.backgroundCheckWifiOnly, settings.installMode,
         )
     }
 }
@@ -124,6 +131,7 @@ fun parseImportJson(raw: String): ParsedImport = try {
             "备份中包含无效的仓库或忽略记录"
         }
         backup.preferences?.let { settings ->
+            check(settings.backgroundCheckIntervalHours in setOf(0, 12, 24)) { "备份中的后台检查周期无效" }
             check(MirrorPresets.all.any { it.id == settings.downloadSourceId }) { "备份中的下载源无效" }
             if (settings.customMirrorPrefix.isNotBlank() || settings.downloadSourceId == "custom") {
                 MirrorUrlBuilder.build(MirrorUrlBuilder.example, "custom", settings.customMirrorPrefix)

@@ -7,6 +7,7 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
@@ -20,6 +21,7 @@ import kotlinx.coroutines.flow.map
 private val Context.gitDockPreferences by preferencesDataStore(name = "gitdock_preferences")
 
 enum class ThemeMode { SYSTEM, LIGHT, DARK }
+enum class InstallMode { SYSTEM, SHIZUKU }
 
 data class UserPreferences(
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
@@ -32,6 +34,10 @@ data class UserPreferences(
     val enableOnlineCatalogMatch: Boolean = true,
     val lastScanAt: Long = 0L,
     val autoMirrorFallback: Boolean = true,
+    val backgroundCheckIntervalHours: Int = 0,
+    val backgroundCheckWifiOnly: Boolean = true,
+    val installMode: InstallMode = InstallMode.SYSTEM,
+    val lastNotifiedUpdatesSignature: String = "",
 )
 
 class UserPreferencesRepository internal constructor(
@@ -50,6 +56,10 @@ class UserPreferencesRepository internal constructor(
     private val online = booleanPreferencesKey("online_catalog")
     private val scanAt = longPreferencesKey("last_scan_at")
     private val mirrorFallback = booleanPreferencesKey("auto_mirror_fallback")
+    private val interval = intPreferencesKey("background_check_interval_hours")
+    private val wifiOnly = booleanPreferencesKey("background_check_wifi_only")
+    private val installer = stringPreferencesKey("install_mode")
+    private val notified = stringPreferencesKey("last_notified_updates_signature")
 
     val values = store.data.catch { failure ->
         if (failure is IOException) emit(emptyPreferences()) else throw failure
@@ -65,6 +75,10 @@ class UserPreferencesRepository internal constructor(
             enableOnlineCatalogMatch = values[online] ?: true,
             lastScanAt = values[scanAt] ?: 0L,
             autoMirrorFallback = values[mirrorFallback] ?: true,
+            backgroundCheckIntervalHours = values[interval] ?: 0,
+            backgroundCheckWifiOnly = values[wifiOnly] ?: true,
+            installMode = InstallMode.entries.firstOrNull { it.name == values[installer] } ?: InstallMode.SYSTEM,
+            lastNotifiedUpdatesSignature = values[notified].orEmpty(),
         )
     }.flowOn(Dispatchers.IO)
 
@@ -100,6 +114,13 @@ class UserPreferencesRepository internal constructor(
     suspend fun setAutoCheck(value: Boolean) = write(autoCheck, value)
     suspend fun setOnlineCatalog(value: Boolean) = write(online, value)
     suspend fun setLastScanAt(value: Long) = write(scanAt, value)
+    suspend fun setBackgroundCheckIntervalHours(value: Int) {
+        require(value in setOf(0, 12, 24))
+        write(interval, value)
+    }
+    suspend fun setBackgroundCheckWifiOnly(value: Boolean) = write(wifiOnly, value)
+    suspend fun setInstallMode(value: InstallMode) = write(installer, value.name)
+    suspend fun setLastNotifiedUpdatesSignature(value: String) = write(notified, value)
 
     internal suspend fun restoreSettings(settings: UserPreferences) = edit { values ->
         values[theme] = settings.themeMode.name
@@ -110,5 +131,8 @@ class UserPreferencesRepository internal constructor(
         values[autoScan] = settings.autoScanOnLaunch
         values[autoCheck] = settings.autoCheckOnLaunch
         values[online] = settings.enableOnlineCatalogMatch
+        values[interval] = settings.backgroundCheckIntervalHours
+        values[wifiOnly] = settings.backgroundCheckWifiOnly
+        values[installer] = settings.installMode.name
     }
 }
