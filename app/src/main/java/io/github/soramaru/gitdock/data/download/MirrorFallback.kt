@@ -8,6 +8,8 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
 
 internal data class MirrorCandidate(val sourceId: String, val url: String)
 
+internal class DownloadFailure(override val message: String, val retryable: Boolean = false) : IOException(message)
+
 internal fun mirrorCandidates(original: String, settings: UserPreferences): List<MirrorCandidate> {
     val direct = MirrorUrlBuilder.build(original, "direct")
     val selected = MirrorPresets.find(settings.downloadSourceId).id
@@ -27,7 +29,6 @@ internal fun isRetryableMirrorStatus(code: Int): Boolean = code in setOf(403, 40
 
 internal suspend fun <T> withMirrorFallback(
     candidates: List<MirrorCandidate>,
-    canFallback: (IOException) -> Boolean,
     attempt: suspend (MirrorCandidate, Int) -> T,
 ): T {
     require(candidates.isNotEmpty())
@@ -37,7 +38,7 @@ internal suspend fun <T> withMirrorFallback(
             return attempt(candidate, index)
         } catch (failure: IOException) {
             currentCoroutineContext().ensureActive()
-            if (index == candidates.lastIndex || !canFallback(failure)) throw failure
+            if (index == candidates.lastIndex || failure is DownloadFailure && !failure.retryable) throw failure
         }
     }
     throw IllegalStateException("No download source attempted")

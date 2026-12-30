@@ -64,6 +64,17 @@ internal fun archiveError(actual: String?, expected: String?): String? = when {
     else -> null
 }
 
+internal fun requireDownloadPackage(actual: String?, expected: String?): String {
+    archiveError(actual, expected)?.let { throw DownloadFailure(it, retryable = actual.isNullOrBlank()) }
+    return requireNotNull(actual)
+}
+
+internal fun requireAssetSize(expected: Long, actual: Long) {
+    if (expected > 0 && actual >= 0 && actual != expected) {
+        throw DownloadFailure("文件大小与发布资产不符", retryable = true)
+    }
+}
+
 class ApkDownloadManager(context: Context, private val http: OkHttpClient, private val scope: CoroutineScope) {
     private val app = context.applicationContext
     private val signatures = ApkSignatureVerifier(app.packageManager)
@@ -178,20 +189,20 @@ class ApkDownloadManager(context: Context, private val http: OkHttpClient, priva
             } ?: throw DownloadFailure("无法创建下载目录")
         }
         try {
-            val size = withMirrorFallback(candidates, { it !is DownloadFailure || it.retryable }) { candidate, index ->
+            val (size, actual) = withMirrorFallback(candidates) { candidate, index ->
                 if (part.exists() && !part.delete()) throw DownloadFailure("无法清理未完成的下载文件")
                 val progress = DownloadStatus.Downloading(0, task.expectedSize, 0, candidate.sourceId, index > 0)
                 publish(task.copy(status = progress))
-                transfer(task, candidate.url, part, progress)
+                val bytes = transfer(task, candidate.url, part, progress)
+                currentCoroutineContext().ensureActive()
+                bytes to requireDownloadPackage(signatures.archivePackage(part), task.expectedPackageName)
             }
             currentCoroutineContext().ensureActive()
-            val actual = signatures.archivePackage(part)
-            archiveError(actual, task.expectedPackageName)?.let { throw DownloadFailure(it) }
-            signatures.verify(part, task.expectedPackageName ?: requireNotNull(actual))?.let { throw DownloadFailure(it) }
+            signatures.verify(part, actual)?.let { throw DownloadFailure(it) }
             currentCoroutineContext().ensureActive()
             synchronized(diskLock) {
                 if (!part.renameTo(destination)) throw DownloadFailure("无法保存 APK，请删除旧文件后重试")
-                publish(task.copy(status = DownloadStatus.Completed(destination.absolutePath, size, requireNotNull(actual))))
+                publish(task.copy(status = DownloadStatus.Completed(destination.absolutePath, size, actual)))
             }
         } finally {
             part.delete()
@@ -232,22 +243,23 @@ class ApkDownloadManager(context: Context, private val http: OkHttpClient, priva
         response: okhttp3.Response, task: DownloadTask, part: File, offset: Long, progress: DownloadStatus.Downloading,
     ): Long {
         if (!response.isSuccessful) throw DownloadFailure("下载失败（HTTP ${response.code}），可尝试切换下载源", isRetryableMirrorStatus(response.code))
-        val body = response.body ?: throw DownloadFailure("下载响应为空")
+        val body = response.body ?: throw DownloadFailure("下载响应为空", retryable = true)
         val length = body.contentLength().let { if (it < 0) -1L else offset + it }
         val total = if (task.expectedSize > 0) task.expectedSize else length
-        if (task.expectedSize > 0 && length >= 0 && task.expectedSize != length) throw DownloadFailure("文件大小与发布资产不符")
+        requireAssetSize(task.expectedSize, length)
         var bytes = offset
         var lastTime = System.nanoTime()
         var lastBytes = offset
         publish(task.copy(status = progress.copy(downloadedBytes = offset, totalBytes = total)))
-        writeToDisk { FileOutputStream(part, offset > 0).buffered() }.use { output ->
+        val output = writeToDisk { FileOutputStream(part, offset > 0) }
+        try {
             val buffer = ByteArray(64 * 1024)
             val input = body.byteStream()
             while (true) {
                 val count = input.read(buffer)
                 if (count < 0) break
                 bytes += count
-                if (total > 0 && bytes > total) throw DownloadFailure("文件大小与发布资产不符")
+                if (total > 0 && bytes > total) requireAssetSize(total, bytes)
                 writeToDisk { output.write(buffer, 0, count) }
                 val now = System.nanoTime()
                 val elapsed = now - lastTime
@@ -258,9 +270,10 @@ class ApkDownloadManager(context: Context, private val http: OkHttpClient, priva
                     lastBytes = bytes
                 }
             }
-            writeToDisk { output.flush() }
+        } finally {
+            writeToDisk { output.close() }
         }
-        if (bytes == 0L || total > 0 && bytes != total) throw DownloadFailure("文件不完整，请重新下载")
+        if (bytes == 0L || total > 0 && bytes != total) throw DownloadFailure("文件不完整，请重新下载", retryable = true)
         return bytes
     }
 
@@ -314,6 +327,4 @@ class ApkDownloadManager(context: Context, private val http: OkHttpClient, priva
     }
 
     suspend fun clearCompleted(): Int = tasks.value.values.filter { it.status is DownloadStatus.Completed }.count { delete(it.id) }
-
-    private class DownloadFailure(override val message: String, val retryable: Boolean = false) : IOException(message)
 }

@@ -1,6 +1,7 @@
 package io.github.soramaru.gitdock.data.preferences
 
 import android.content.Context
+import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
@@ -10,6 +11,7 @@ import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import java.io.IOException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.flowOn
@@ -32,8 +34,12 @@ data class UserPreferences(
     val autoMirrorFallback: Boolean = true,
 )
 
-class UserPreferencesRepository(context: Context) {
-    private val store = context.applicationContext.gitDockPreferences
+class UserPreferencesRepository internal constructor(
+    private val store: DataStore<Preferences>,
+    private val encryptToken: (String) -> String = TokenCipher::encrypt,
+) {
+    constructor(context: Context) : this(context.applicationContext.gitDockPreferences)
+
     private val theme = stringPreferencesKey("theme_mode")
     private val dynamicKey = booleanPreferencesKey("dynamic_color")
     private val token = stringPreferencesKey("github_token")
@@ -63,19 +69,26 @@ class UserPreferencesRepository(context: Context) {
     }.flowOn(Dispatchers.IO)
 
     private suspend fun edit(change: (MutablePreferences) -> Unit) {
-        store.edit { values ->
-            change(values)
-            val storedToken = values[token].orEmpty()
-            if (TokenCipher.isLegacy(storedToken)) {
-                values[token] = TokenCipher.encrypt(storedToken)
+        store.edit { change(it) }
+    }
+
+    suspend fun migrateLegacyTokenIfNeeded() {
+        try {
+            edit { values ->
+                val storedToken = values[token].orEmpty()
+                if (TokenCipher.isLegacy(storedToken)) values[token] = encryptToken(storedToken)
             }
+        } catch (failure: CancellationException) {
+            throw failure
+        } catch (_: Exception) {
+            return
         }
     }
 
     private suspend fun <T> write(key: Preferences.Key<T>, value: T) = edit { it[key] = value }
     suspend fun setTheme(value: ThemeMode) = write(theme, value.name)
     suspend fun setDynamicColor(value: Boolean) = write(dynamicKey, value)
-    suspend fun setToken(value: String) = edit { it[token] = TokenCipher.encrypt(value.trim()) }
+    suspend fun setToken(value: String) = edit { it[token] = encryptToken(value.trim()) }
     suspend fun setDownloadSource(id: String, prefix: String? = null) {
         edit { values ->
             values[downloadSource] = id

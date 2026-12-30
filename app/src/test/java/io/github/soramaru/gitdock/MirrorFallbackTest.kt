@@ -1,12 +1,16 @@
 package io.github.soramaru.gitdock
 
+import io.github.soramaru.gitdock.data.download.DownloadFailure
 import io.github.soramaru.gitdock.data.download.MirrorHealthChecker
 import io.github.soramaru.gitdock.data.download.MirrorUrlBuilder
 import io.github.soramaru.gitdock.data.download.isRetryableMirrorStatus
 import io.github.soramaru.gitdock.data.download.mirrorCandidates
+import io.github.soramaru.gitdock.data.download.requireAssetSize
+import io.github.soramaru.gitdock.data.download.requireDownloadPackage
 import io.github.soramaru.gitdock.data.download.withMirrorFallback
 import io.github.soramaru.gitdock.data.preferences.UserPreferences
 import java.io.IOException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
@@ -20,7 +24,7 @@ class MirrorFallbackTest {
     @Test fun triesSelectedFirstAndDirectLastOnNetworkFailures() = runBlocking {
         val candidates = mirrorCandidates(original, UserPreferences(downloadSourceId = "ghfast"))
         val attempts = mutableListOf<String>()
-        val url = withMirrorFallback(candidates, { true }) { source, _ ->
+        val url = withMirrorFallback(candidates) { source, _ ->
             attempts += source.sourceId
             if (source.sourceId != "direct") throw IOException("network")
             source.url
@@ -40,7 +44,7 @@ class MirrorFallbackTest {
         val candidates = mirrorCandidates(original, UserPreferences(downloadSourceId = "ghfast", autoMirrorFallback = false))
         val attempts = mutableListOf<String>()
         val result = runCatching {
-            withMirrorFallback(candidates, { true }) { source, _ ->
+            withMirrorFallback(candidates) { source, _ ->
                 attempts += source.sourceId
                 throw IOException("network")
             }
@@ -53,18 +57,58 @@ class MirrorFallbackTest {
         assertTrue(listOf(403, 404, 429, 500, 503, 599).all(::isRetryableMirrorStatus))
         assertFalse(listOf(400, 401, 416, 499, 600).any(::isRetryableMirrorStatus))
         val candidates = mirrorCandidates(original, UserPreferences(downloadSourceId = "ghfast"))
-        assertEquals("gh-proxy", withMirrorFallback(candidates, { true }) { source, index ->
+        assertEquals("gh-proxy", withMirrorFallback(candidates) { source, index ->
             if (index == 0) throw IOException("network")
             source.sourceId
         })
-        var attempts = 0
-        runCatching {
-            withMirrorFallback(candidates, { false }) { _, _ ->
-                attempts++
-                throw IOException("disk")
-            }
+    }
+
+    @Test fun retriesInvalidApkAndWrongSizeUntilValidResponse() = runBlocking {
+        val candidates = mirrorCandidates(original, UserPreferences(downloadSourceId = "ghfast"))
+        val attempts = mutableListOf<String>()
+        val result = withMirrorFallback(candidates) { source, index ->
+            attempts += source.sourceId
+            requireAssetSize(1024, if (index == 0) 32L else 1024L)
+            requireDownloadPackage(if (index == 1) null else "app.correct", "app.correct")
         }
-        assertEquals(1, attempts)
+        assertEquals("app.correct", result)
+        assertEquals(listOf("ghfast", "gh-proxy", "mirror-ghproxy"), attempts)
+    }
+
+    @Test fun invalidResponseStopsAtLastSourceOrWhenFallbackDisabled() = runBlocking {
+        listOf(true, false).forEach { enabled ->
+            val candidates = mirrorCandidates(original, UserPreferences(downloadSourceId = "ghfast", autoMirrorFallback = enabled))
+            val attempts = mutableListOf<String>()
+            val failure = runCatching {
+                withMirrorFallback(candidates) { source, _ ->
+                    attempts += source.sourceId
+                    requireDownloadPackage(null, null)
+                }
+            }.exceptionOrNull()
+            assertTrue(failure is DownloadFailure)
+            assertEquals(candidates.map { it.sourceId }, attempts)
+            assertEquals(if (enabled) "direct" else "ghfast", attempts.last())
+        }
+    }
+
+    @Test fun packageMismatchDiskFailureAndCancellationNeverSwitchSources() = runBlocking {
+        val candidates = mirrorCandidates(original, UserPreferences(downloadSourceId = "ghfast"))
+        val failures = listOf<() -> Unit>(
+            { requireDownloadPackage("app.wrong", "app.expected") },
+            { throw DownloadFailure("无法写入 APK") },
+            { throw CancellationException() },
+        )
+        failures.forEach { fail ->
+            var attempts = 0
+            val result = runCatching {
+                withMirrorFallback(candidates) { _, _ ->
+                    attempts++
+                    fail()
+                }
+            }
+            assertTrue(result.isFailure)
+            assertEquals(1, attempts)
+        }
     }
 
     @Test fun probesWithHeadAndRecognizesRedirectsAndUnsupportedHead() = runBlocking {

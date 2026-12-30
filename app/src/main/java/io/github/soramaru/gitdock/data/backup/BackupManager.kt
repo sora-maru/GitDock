@@ -16,6 +16,7 @@ import io.github.soramaru.gitdock.data.preferences.UserPreferences
 import io.github.soramaru.gitdock.data.preferences.UserPreferencesRepository
 import io.github.soramaru.gitdock.data.repository.resolvedStatus
 import io.github.soramaru.gitdock.domain.GitHubUrlParser
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
@@ -89,7 +90,22 @@ data class ImportSummary(
     val skippedNonGitHub: Int,
     val restoredIgnored: Int,
     val preferencesApplied: Boolean,
+    val preferencesError: String? = null,
 )
+
+internal suspend fun ImportSummary.restorePreferences(
+    preferences: BackupPreferences?, restore: suspend (UserPreferences) -> Unit,
+): ImportSummary {
+    if (preferences == null) return this
+    return try {
+        restore(preferences.toSettings())
+        copy(preferencesApplied = true)
+    } catch (failure: CancellationException) {
+        throw failure
+    } catch (_: Exception) {
+        copy(preferencesApplied = false, preferencesError = "部分偏好设置未恢复")
+    }
+}
 
 private val backupJson = Json { ignoreUnknownKeys = true; encodeDefaults = true; prettyPrint = true }
 
@@ -166,8 +182,7 @@ class BackupManager(
             }
             val parsed = parseImportJson(raw)
             val summary = merge(parsed)
-            parsed.backup.preferences?.let { settings.restoreSettings(it.toSettings()) }
-            summary.copy(preferencesApplied = parsed.backup.preferences != null)
+            summary.restorePreferences(parsed.backup.preferences, settings::restoreSettings)
         }
     }
 

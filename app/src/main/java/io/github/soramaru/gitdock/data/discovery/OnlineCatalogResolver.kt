@@ -31,29 +31,42 @@ internal fun parseFDroidYaml(metadata: String): RepoCoordinates? {
     return coordinates("SourceCode") ?: coordinates("Repo")
 }
 
-fun parseIzzyOnDroidHtml(html: String): RepoCoordinates? {
+private data class IzzyPage(val repo: RepoCoordinates?)
+
+fun parseIzzyOnDroidHtml(packageName: String, html: String): RepoCoordinates? = parseIzzyPage(packageName, html)?.repo
+
+private fun parseIzzyPage(packageName: String, html: String): IzzyPage? {
+    if (!androidPackagePattern.matches(packageName)) return null
     val page = Jsoup.parse(html)
     page.select("footer, header, nav, aside, [role=banner], [role=contentinfo], [role=navigation], " +
-        "[id*=footer], [class*=footer], #header, .header, [id*=sponsor], [class*=sponsor], #donate, .donate").remove()
+        "[id*=footer], [class*=footer], #header, .header, [id*=sponsor], [class*=sponsor], #donate, .donate, #desc, .description").remove()
+    val details = page.selectFirst("#appdetails") ?: page.body()
+    val rows = details.select("tr").map { it.children() }.filter { it.size == 2 && it[0].tagName() in setOf("th", "td") }
+    val identifiers = rows.filter { it[0].text().trimEnd(':').lowercase() in setOf("appid", "app id", "package", "package name") }
+        .map { it[1].text() } + details.select("#appid, .appid, #packageName, .package-name").eachText()
+    if (identifiers.isNotEmpty()) {
+        if (identifiers.any { it != packageName }) return null
+    } else if (!Regex("(?<![A-Za-z0-9_.])${Regex.escape(packageName)}(?![A-Za-z0-9_.])").containsMatchIn(page.title())) {
+        return null
+    }
     val labels = setOf("source", "source code", "sources", "repo", "repository")
     fun isSource(label: String) = label.trim().trimEnd(':').trim().lowercase() in labels
-    val sourceLinks = page.select("a[href]").asSequence().filter { isSource(it.text()) }.toMutableSet()
-    page.select("tr").forEach { row ->
-        val cells = row.children()
-        if (cells.size == 2 && cells[0].tagName() in setOf("th", "td") && isSource(cells[0].text())) {
-            sourceLinks.addAll(cells[1].select("a[href]"))
-        }
+    val sourceLinks = details.select(".package a[href], .metadata a[href], #metadata a[href]")
+        .asSequence().filter { isSource(it.text()) }.toMutableSet()
+    rows.forEach { cells ->
+        if (isSource(cells[0].text())) sourceLinks.addAll(cells[1].select("a[href]"))
     }
-    page.select("dt").forEach { label ->
+    details.select("dt").forEach { label ->
         val value = label.nextElementSibling()
         if (isSource(label.text()) && value?.tagName() == "dd") sourceLinks.addAll(value.select("a[href]"))
     }
-    return sourceLinks.mapNotNull { link ->
+    val matches = sourceLinks.mapNotNull { link ->
         val href = link.attr("href")
         val url = href.toHttpUrlOrNull() ?: return@mapNotNull null
         if (!url.isHttps || url.host != "github.com" || url.encodedPath.trimEnd('/').count { it == '/' } != 2) null
         else GitHubUrlParser.parse(href)
-    }.distinctBy { it.key }.singleOrNull()
+    }.distinctBy { it.key }
+    return if (matches.size > 1) null else IzzyPage(matches.singleOrNull())
 }
 
 class OnlineCatalogResolver(
@@ -70,7 +83,7 @@ class OnlineCatalogResolver(
     private var pausedUntil = 0L
 
     private suspend fun cachedEntry(packageName: String): OnlineLookupCacheEntity? =
-        cache.get(packageName)?.takeIf { now() - it.checkedAt in 0 until ONLINE_LOOKUP_TTL_MS }
+        cache.get(packageName)?.takeIf { it.source != "izzyondroid" && now() - it.checkedAt in 0 until ONLINE_LOOKUP_TTL_MS }
 
     private fun OnlineLookupCacheEntity.coordinates(): RepoCoordinates? =
         if (owner != null && repo != null) RepoCoordinates(owner, repo) else null
@@ -89,7 +102,7 @@ class OnlineCatalogResolver(
                 true
             }
         }
-        val fdroid = if (allowed) lookup(fdroidBase, "$packageName.yml", ::parseFDroidYaml) else Lookup(false)
+        val fdroid = if (allowed) lookup(fdroidBase, "$packageName.yml") { Lookup(true, parseFDroidYaml(it)) } else Lookup(false)
         fdroid.retrySeconds?.let { seconds ->
             launchLock.withLock {
                 pausedUntil = maxOf(pausedUntil, monotonicMillis() + seconds.coerceIn(1L, 600L) * 1000L)
@@ -99,8 +112,11 @@ class OnlineCatalogResolver(
             remember(packageName, "fdroid", fdroid.repo)
             return@withPermit fdroid.repo
         }
-        val izzy = lookup(izzyBase, packageName, ::parseIzzyOnDroidHtml)
-        if (izzy.repo != null) remember(packageName, "izzyondroid", izzy.repo)
+        val izzy = lookup(izzyBase, packageName) { html ->
+            val page = parseIzzyPage(packageName, html)
+            Lookup(page != null, page?.repo)
+        }
+        if (izzy.repo != null) remember(packageName, "izzyondroid_verified", izzy.repo)
         else if (fdroid.completed && izzy.completed) remember(packageName, "none", null)
         izzy.repo
     }
@@ -109,7 +125,7 @@ class OnlineCatalogResolver(
         cache.save(OnlineLookupCacheEntity(packageName, repo?.owner, repo?.repo, source, now()))
     }
 
-    private suspend fun lookup(base: HttpUrl, path: String, parse: (String) -> RepoCoordinates?): Lookup {
+    private suspend fun lookup(base: HttpUrl, path: String, parse: (String) -> Lookup): Lookup {
         val url = base.newBuilder().addPathSegment(path).build()
         val request = Request.Builder().url(url).header("User-Agent", "GitDock-Android").build()
         return try {
@@ -118,7 +134,7 @@ class OnlineCatalogResolver(
                     200 -> {
                         val limit = 2L * 1024 * 1024
                         val sample = response.peekBody(limit + 1).bytes()
-                        if (sample.size > limit) Lookup(false) else Lookup(true, parse(sample.toString(Charsets.UTF_8)))
+                        if (sample.size > limit) Lookup(false) else parse(sample.toString(Charsets.UTF_8))
                     }
                     404, 410 -> Lookup(true)
                     429, 503 -> Lookup(false, retrySeconds = response.header("Retry-After")?.toLongOrNull() ?: 30L)

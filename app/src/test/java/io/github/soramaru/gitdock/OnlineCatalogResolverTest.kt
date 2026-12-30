@@ -16,6 +16,14 @@ import org.junit.Test
 
 class OnlineCatalogResolverTest {
     private val expected = RepoCoordinates("example", "project")
+    private val sourceLink = "<a class='paddedlink' href='https://github.com/example/project'>Source</a>"
+
+    private fun izzyPage(id: String, links: String = sourceLink) = """
+        <div id="appdetails">
+          <div id="keydata"><table><tr><td><b>AppID:</b></td><td>$id</td></tr></table></div>
+          <div class="package"><center>$links</center></div>
+        </div>
+    """.trimIndent()
 
     @Test fun fdroidUsesTopLevelSourceFieldsOnly() {
         assertEquals(expected, parseFDroidYaml("""
@@ -29,33 +37,65 @@ class OnlineCatalogResolverTest {
     }
 
     @Test fun izzyOnlyAcceptsExplicitSourceLinksOrMetadataLabels() {
-        assertEquals(expected, parseIzzyOnDroidHtml("""
+        assertEquals(expected, parseIzzyOnDroidHtml("app.found", izzyPage("app.found")))
+        assertEquals(expected, parseIzzyOnDroidHtml("app.found", """
+            <title>Example (app.found) - IzzyOnDroid</title>
             <div class="package"><a href="https://github.com/other/site">Website</a>
             <a href="https://github.com/example/project.git"><strong>Source</strong> Code</a></div>
+            <div id="desc"><a href="https://github.com/other/site">Source</a></div>
+            <a href="https://github.com/other/unrelated">Source</a>
             <footer><a href="https://github.com/site/footer">Source</a></footer>
             <div class="sponsors"><a href="https://github.com/site/sponsor">Source</a></div>
         """))
-        assertEquals(expected, parseIzzyOnDroidHtml("""
+        assertEquals(expected, parseIzzyOnDroidHtml("app.found", """
+            <span class="package-name">app.found</span>
             <table><tr><th>Repository:</th><td><a href="https://github.com/example/project/">GitHub</a></td></tr></table>
         """))
-        assertEquals(expected, parseIzzyOnDroidHtml("""
+        assertEquals(expected, parseIzzyOnDroidHtml("app.found", """
+            <span id="appid">app.found</span>
             <dl><dt>Sources</dt><dd><a href='https://github.com/example/project'>Open on GitHub</a></dd></dl>
         """))
     }
 
+    @Test fun izzyRequiresExactIdentityAndScopedMetadata() {
+        val links = "<div class='package'>$sourceLink</div>"
+        assertNull(parseIzzyOnDroidHtml("app.found", "<p>app.found not found</p>$links"))
+        assertNull(parseIzzyOnDroidHtml("app.found", "<title>app.found.extra</title>$links"))
+        assertNull(parseIzzyOnDroidHtml("app.found", "<title>app.found</title>" + izzyPage("app.other")))
+        assertNull(parseIzzyOnDroidHtml("app.found", izzyPage("app.Found")))
+        assertNull(parseIzzyOnDroidHtml("app.found", "<title>app.found</title>$sourceLink"))
+        assertNull(parseIzzyOnDroidHtml("app.found", "<title>app.found</title><footer>$links</footer>"))
+    }
+
     @Test fun izzyRejectsFooterSponsorsLookalikesAndAmbiguousSources() {
-        assertNull(parseIzzyOnDroidHtml("""
+        assertNull(parseIzzyOnDroidHtml("app.found", izzyPage("app.found", """
             <div id="footer"><a href="https://github.com/site/index">Source</a></div>
             <a href="https://github.com/site/funding">Sponsor</a>
             <a href="https://github.com.evil.test/example/project">Source</a>
             <a href="https://github.com/example/project/releases">Repo</a>
             <a href="https://github.com/sponsors/example">Repo</a>
             <script>let x = '<a href="https://github.com/site/index">Source</a>'</script>
-        """))
-        assertNull(parseIzzyOnDroidHtml("""
+        """)))
+        assertNull(parseIzzyOnDroidHtml("app.found", izzyPage("app.found", """
             <a href="https://github.com/example/project">Source</a>
             <a href="https://github.com/other/project">Repo</a>
-        """))
+        """)))
+    }
+
+    @Test fun unverifiedIzzyPagesAreNeitherHitsNorSevenDayMisses() = runBlocking {
+        MockWebServer().use { server ->
+            server.start()
+            val cache = MemoryCache()
+            val resolver = OnlineCatalogResolver(OkHttpClient(), cache, server.url("/fdroid/"), server.url("/izzy/"))
+            server.enqueue(MockResponse().setResponseCode(404))
+            server.enqueue(MockResponse().setBody(izzyPage("app.other")))
+            assertNull(resolver.resolve("app.found"))
+            assertNull(cache.get("app.found"))
+            server.enqueue(MockResponse().setResponseCode(404))
+            server.enqueue(MockResponse().setBody(izzyPage("app.found", "")))
+            assertNull(resolver.resolve("app.found"))
+            assertEquals("none", cache.get("app.found")?.source)
+        }
     }
 
     @Test fun persistsHitsAndMissesAcrossResolverInstancesAndExpiresAtSevenDays() = runBlocking {
@@ -66,11 +106,12 @@ class OnlineCatalogResolverTest {
             val client = OkHttpClient()
             fun resolver() = OnlineCatalogResolver(client, cache, server.url("/fdroid/"), server.url("/izzy/")) { now }
             server.enqueue(MockResponse().setResponseCode(404))
-            server.enqueue(MockResponse().setBody("<a href='https://github.com/example/project'>Source</a>"))
+            cache.save(OnlineLookupCacheEntity("app.found", "other", "unverified", "izzyondroid", now))
+            server.enqueue(MockResponse().setBody(izzyPage("app.found")))
             assertEquals(expected, resolver().resolve("app.found"))
             assertEquals("/fdroid/app.found.yml", server.takeRequest().path)
             assertEquals("/izzy/app.found", server.takeRequest().path)
-            assertEquals("izzyondroid", cache.get("app.found")?.source)
+            assertEquals("izzyondroid_verified", cache.get("app.found")?.source)
             assertEquals(expected, resolver().cached("app.found"))
             assertEquals(expected, resolver().resolve("app.found"))
 

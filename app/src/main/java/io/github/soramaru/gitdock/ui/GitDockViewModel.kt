@@ -58,7 +58,7 @@ class GitDockViewModel(container: AppContainer) : ViewModel() {
     fun updateCatalog() = perform {
         if (!updatingCatalogState.compareAndSet(expect = false, update = true)) return@perform
         try {
-            val count = catalogs.refreshRemoteCatalog(settings.values.first())
+            val count = catalogs.refreshRemoteCatalog()
             notice("应用映射库已更新，共 $count 条")
         } catch (failure: CancellationException) {
             throw failure
@@ -89,9 +89,14 @@ class GitDockViewModel(container: AppContainer) : ViewModel() {
             notice("无法读取备份文件，请重新选择")
             return@perform
         }
-        val applied = if (result.preferencesApplied) "已恢复设置" else "未改动设置"
-        notice("导入完成：新增 ${result.addedRepos}，更新 ${result.updatedRepos}，跳过非 GitHub ${result.skippedNonGitHub}，恢复忽略 ${result.restoredIgnored}；$applied")
-        repository.syncOnlineCatalogPreference()
+        val count = result.addedRepos + result.updatedRepos
+        val outcome = when {
+            result.preferencesError != null -> "已导入 $count 个仓库，但${result.preferencesError}"
+            result.preferencesApplied -> "导入完成，已恢复设置"
+            else -> "导入完成，未改动设置"
+        }
+        notice("$outcome。新增 ${result.addedRepos}，更新 ${result.updatedRepos}，跳过非 GitHub ${result.skippedNonGitHub}，恢复忽略 ${result.restoredIgnored} 项")
+        if (result.preferencesApplied) repository.syncOnlineCatalogPreference()
         repository.checkAll()
     }
 

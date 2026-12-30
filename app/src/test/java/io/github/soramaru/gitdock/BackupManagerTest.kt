@@ -4,15 +4,37 @@ import io.github.soramaru.gitdock.data.backup.BackupIgnored
 import io.github.soramaru.gitdock.data.backup.BackupPreferences
 import io.github.soramaru.gitdock.data.backup.BackupRepo
 import io.github.soramaru.gitdock.data.backup.GitDockBackup
+import io.github.soramaru.gitdock.data.backup.ImportSummary
 import io.github.soramaru.gitdock.data.backup.encodeBackup
 import io.github.soramaru.gitdock.data.backup.parseImportJson
+import io.github.soramaru.gitdock.data.backup.restorePreferences
 import io.github.soramaru.gitdock.data.local.RepoSource
 import io.github.soramaru.gitdock.data.preferences.ThemeMode
 import io.github.soramaru.gitdock.data.preferences.UserPreferences
+import java.io.IOException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
 
 class BackupManagerTest {
+    private val committed = ImportSummary(2, 1, 4, 3, false)
+
+    @Test fun reportsCommittedRoomChangesWhenPreferencesFail() = runBlocking {
+        val result = committed.restorePreferences(BackupPreferences()) { throw IOException("write failed") }
+        assertEquals(committed.copy(preferencesError = "部分偏好设置未恢复"), result)
+        assertFalse(result.preferencesApplied)
+    }
+
+    @Test fun reportsSuccessfulOrAbsentPreferencesAndPropagatesCancellation() = runBlocking {
+        val preferences = BackupPreferences(autoMirrorFallback = false)
+        val success = committed.restorePreferences(preferences) { assertFalse(it.autoMirrorFallback) }
+        assertEquals(committed.copy(preferencesApplied = true), success)
+        assertEquals(committed, committed.restorePreferences(null) { fail("Missing settings must not be written") })
+        val cancelled = runCatching { committed.restorePreferences(preferences) { throw CancellationException() } }
+        assertTrue(cancelled.exceptionOrNull() is CancellationException)
+    }
+
     @Test fun roundTripsNativeBackupWithIgnoredReposAndNonSensitiveSettings() {
         val settings = UserPreferences(themeMode = ThemeMode.DARK, dynamicColor = false, githubToken = "sample-private-token",
             downloadSourceId = "custom", customMirrorPrefix = "https://example.org/{url}", autoMirrorFallback = false,

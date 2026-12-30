@@ -2,8 +2,6 @@ package io.github.soramaru.gitdock.data.discovery
 
 import android.content.Context
 import android.util.AtomicFile
-import io.github.soramaru.gitdock.data.download.MirrorUrlBuilder
-import io.github.soramaru.gitdock.data.preferences.UserPreferences
 import io.github.soramaru.gitdock.data.remote.consume
 import io.github.soramaru.gitdock.data.remote.gitDockJson
 import io.github.soramaru.gitdock.domain.GitHubUrlParser
@@ -16,6 +14,20 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
+
+private const val officialCatalogUrl = "https://raw.githubusercontent.com/sora-maru/GitDock/main/app/src/main/assets/known_apps.json"
+
+internal suspend fun fetchOfficialCatalog(http: OkHttpClient): ByteArray {
+    val client = http.newBuilder().followRedirects(false).build()
+    val request = Request.Builder().url(officialCatalogUrl).header("User-Agent", "GitDock-Android").build()
+    return client.newCall(request).consume { response ->
+        check(response.isSuccessful) { "映射库下载失败（HTTP ${response.code}）" }
+        val limit = 1024L * 1024
+        val bytes = response.peekBody(limit + 1).bytes()
+        require(bytes.size <= limit) { "映射库文件过大" }
+        bytes
+    }
+}
 
 internal fun parseKnownAppsCatalog(raw: String): List<KnownApp> {
     val rows = gitDockJson.decodeFromString<List<KnownApp>>(raw)
@@ -32,7 +44,7 @@ internal fun parseKnownAppsCatalog(raw: String): List<KnownApp> {
 class KnownAppsCatalogStore(context: Context, private val http: OkHttpClient) {
     private val app = context.applicationContext
     private val directory = File(app.filesDir, "catalog")
-    private val updated = AtomicFile(File(directory, "known_apps.json"))
+    private val updated = AtomicFile(File(directory, "known_apps_official.json"))
     private val lock = Mutex()
     private var catalog: Map<String, KnownApp>? = null
     private val mutableCount = MutableStateFlow<Int?>(null)
@@ -48,18 +60,9 @@ class KnownAppsCatalogStore(context: Context, private val http: OkHttpClient) {
         }
     }
 
-    suspend fun refreshRemoteCatalog(settings: UserPreferences): Int = withContext(Dispatchers.IO) {
+    suspend fun refreshRemoteCatalog(): Int = withContext(Dispatchers.IO) {
         lock.withLock {
-            val original = "https://raw.githubusercontent.com/sora-maru/GitDock/main/app/src/main/assets/known_apps.json"
-            val url = MirrorUrlBuilder.build(original, settings.downloadSourceId, settings.customMirrorPrefix)
-            val request = Request.Builder().url(url).header("User-Agent", "GitDock-Android").build()
-            val raw = http.newCall(request).consume { response ->
-                check(response.isSuccessful) { "映射库下载失败（HTTP ${response.code}）" }
-                val limit = 1024L * 1024
-                val bytes = response.peekBody(limit + 1).bytes()
-                require(bytes.size <= limit) { "映射库文件过大" }
-                bytes
-            }
+            val raw = fetchOfficialCatalog(http)
             val rows = parseKnownAppsCatalog(raw.toString(Charsets.UTF_8))
             check(directory.isDirectory || directory.mkdirs()) { "无法创建映射库目录" }
             val output = updated.startWrite()

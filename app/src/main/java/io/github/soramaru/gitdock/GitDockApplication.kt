@@ -19,6 +19,7 @@ import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
 
 class GitDockApplication : Application() {
@@ -40,4 +41,8 @@ class AppContainer(application: Application) {
         AppDiscoveryEngine(InstalledAppsProvider(application), OnlineCatalogResolver(catalogNetwork, database.onlineLookupCache()), catalogs),
         preferences, scope)
     val downloads = ApkDownloadManager(application, network.newBuilder().readTimeout(30, TimeUnit.SECONDS).build(), scope)
+
+    init {
+        scope.launch(Dispatchers.IO) { preferences.migrateLegacyTokenIfNeeded() }
+    }
 }
