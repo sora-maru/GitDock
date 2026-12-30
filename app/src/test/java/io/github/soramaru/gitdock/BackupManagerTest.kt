@@ -1,0 +1,64 @@
+package io.github.soramaru.gitdock
+
+import io.github.soramaru.gitdock.data.backup.BackupIgnored
+import io.github.soramaru.gitdock.data.backup.BackupPreferences
+import io.github.soramaru.gitdock.data.backup.BackupRepo
+import io.github.soramaru.gitdock.data.backup.GitDockBackup
+import io.github.soramaru.gitdock.data.backup.encodeBackup
+import io.github.soramaru.gitdock.data.backup.parseImportJson
+import io.github.soramaru.gitdock.data.local.RepoSource
+import io.github.soramaru.gitdock.data.preferences.ThemeMode
+import io.github.soramaru.gitdock.data.preferences.UserPreferences
+import org.junit.Assert.*
+import org.junit.Test
+
+class BackupManagerTest {
+    @Test fun roundTripsNativeBackupWithIgnoredReposAndNonSensitiveSettings() {
+        val settings = UserPreferences(themeMode = ThemeMode.DARK, dynamicColor = false, githubToken = "sample-private-token",
+            downloadSourceId = "custom", customMirrorPrefix = "https://example.org/{url}", autoMirrorFallback = false,
+            autoScanOnLaunch = false, autoCheckOnLaunch = false, enableOnlineCatalogMatch = false, lastScanAt = 321)
+        val backup = GitDockBackup(exportedAt = 123, repos = listOf(
+            BackupRepo("example", "project", "应用", "app.example", "app.original", RepoSource.AUTO_SCAN,
+                includePrerelease = true, autoLink = false),
+        ), ignored = listOf(BackupIgnored("app.ignored", "example/ignored", "已忽略", 456)),
+            preferences = BackupPreferences.from(settings))
+        val json = encodeBackup(backup)
+        assertTrue(json.contains("\"schemaVersion\": 1"))
+        assertFalse(json.contains(settings.githubToken))
+        assertFalse(json.contains("githubToken", ignoreCase = true))
+        assertFalse(json.contains("lastScanAt"))
+        val decoded = parseImportJson(json)
+        assertEquals(backup, decoded.backup)
+        assertEquals(0, decoded.skippedNonGitHub)
+        assertTrue(decoded.isNative)
+        assertEquals(settings.copy(githubToken = "", lastScanAt = 0), decoded.backup.preferences?.toSettings())
+    }
+
+    @Test fun parsesObtainiumAndCountsSkippedEntries() {
+        val result = parseImportJson("""
+            {"apps":[
+              {"url":"https://github.com/Example/Project/releases/latest","id":"app.project","name":"Project App"},
+              {"url":"https://github.com/Example/Second.git","id":"invalid-id"},
+              {"url":"https://gitlab.com/example/project","name":"GitLab"},
+              {"url":"https://github.com.evil.test/example/project"},
+              {"url":"owner/not-a-url"}
+            ]}
+        """)
+        assertFalse(result.isNative)
+        assertEquals(3, result.skippedNonGitHub)
+        assertEquals(listOf(BackupRepo("Example", "Project", "Project App", "app.project"),
+            BackupRepo("Example", "Second", "Second")), result.backup.repos)
+        assertNull(result.backup.preferences)
+        assertTrue(result.backup.ignored.isEmpty())
+    }
+
+    @Test fun ignoresInjectedTokenAndRejectsInvalidSchemaAndRepository() {
+        val parsed = parseImportJson("""{"schemaVersion":1,"exportedAt":5,"repos":[],"preferences":{"githubToken":"not-imported"}}""")
+        assertEquals("", parsed.backup.preferences?.toSettings()?.githubToken)
+        assertThrows(IllegalStateException::class.java) { parseImportJson("""{"schemaVersion":2,"repos":[]}""") }
+        assertThrows(IllegalStateException::class.java) {
+            parseImportJson("""{"schemaVersion":1,"exportedAt":5,"repos":[{"owner":"bad/user","repo":"example","displayName":"Bad"}]}""")
+        }
+        assertThrows(IllegalArgumentException::class.java) { parseImportJson("{ invalid json") }
+    }
+}

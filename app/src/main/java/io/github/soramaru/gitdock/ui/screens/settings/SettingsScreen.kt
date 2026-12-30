@@ -1,6 +1,8 @@
 package io.github.soramaru.gitdock.ui.screens.settings
 
 import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -19,6 +21,8 @@ import io.github.soramaru.gitdock.data.preferences.ThemeMode
 import io.github.soramaru.gitdock.domain.FormatUtils
 import io.github.soramaru.gitdock.ui.GitDockViewModel
 import io.github.soramaru.gitdock.ui.components.*
+import java.time.LocalDate
+import java.time.format.DateTimeFormatter
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
@@ -28,6 +32,14 @@ fun SettingsScreen(model: GitDockViewModel, modifier: Modifier = Modifier) {
     val preferences by model.preferences.collectAsStateWithLifecycle()
     val ignored by model.ignored.collectAsStateWithLifecycle(initialValue = emptyList())
     val latest by model.rateLimit.collectAsStateWithLifecycle()
+    val catalogCount by model.catalogCount.collectAsStateWithLifecycle()
+    val updatingCatalog by model.updatingCatalog.collectAsStateWithLifecycle()
+    val export = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { result ->
+        if (result != null) model.exportBackup(result)
+    }
+    val importDocument = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { result ->
+        if (result != null) model.importBackup(result)
+    }
     val uri = LocalUriHandler.current
     var mirror by rememberSaveable { mutableStateOf(false) }
     var token by rememberSaveable { mutableStateOf(false) }
@@ -39,7 +51,10 @@ fun SettingsScreen(model: GitDockViewModel, modifier: Modifier = Modifier) {
                 DockCard {
                     GroupTitle("下载源与镜像加速")
                     FilledTonalButton(onClick = { mirror = true }) { Text(MirrorPresets.find(preferences.downloadSourceId).label + " · 更换") }
-                    Hint("新下载和重试都会使用当前下载源，不会将 GitHub Token 发送给镜像。")
+                    Toggle("镜像下载失败时自动回退", preferences.autoMirrorFallback) { enabled ->
+                        model.settingsAction { setAutoMirrorFallback(enabled) }
+                    }
+                    Hint("镜像下载失败时可尝试其他镜像，最后使用 GitHub 官方直链。不会向镜像发送 GitHub Token。")
                 }
             }
             item {
@@ -56,8 +71,12 @@ fun SettingsScreen(model: GitDockViewModel, modifier: Modifier = Modifier) {
                     Toggle("启动时扫描本机应用", preferences.autoScanOnLaunch) { enabled -> model.settingsAction { setAutoScan(enabled) } }
                     Hint("上次扫描：${FormatUtils.relative(preferences.lastScanAt)}")
                     Toggle("匹配在线开源索引", preferences.enableOnlineCatalogMatch) { enabled -> model.setOnlineCatalog(enabled) }
-                    Hint("开启后，未命中的包名会逐个发送至 GitLab，查询 F-Droid 公开元数据。")
+                    Hint("开启后，未命中的包名会用于查询 F-Droid 与 IzzyOnDroid 的公开索引。")
                     Toggle("启动时检查更新", preferences.autoCheckOnLaunch) { enabled -> model.settingsAction { setAutoCheck(enabled) } }
+                    Hint(catalogCount?.let { "当前应用映射库：$it 条" } ?: "尚未读取应用映射库")
+                    TextButton(enabled = !updatingCatalog, onClick = { model.updateCatalog() }) {
+                        Text(if (updatingCatalog) "正在更新映射库…" else "更新内置应用映射库")
+                    }
                     TextButton(onClick = { manageIgnored = true }) { Text("已忽略的应用（${ignored.size}）") }
                 }
             }
@@ -81,6 +100,21 @@ fun SettingsScreen(model: GitDockViewModel, modifier: Modifier = Modifier) {
             }
             item {
                 DockCard {
+                    GroupTitle("备份与恢复")
+                    Hint("导出追踪仓库、忽略记录和设置，不包含 GitHub Token。可导入 GitDock 或 Obtainium 的 JSON 文件。")
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(onClick = {
+                            val date = LocalDate.now().format(DateTimeFormatter.BASIC_ISO_DATE)
+                            export.launch("gitdock-backup-$date.json")
+                        }) { Text("导出备份") }
+                        TextButton(onClick = { importDocument.launch(arrayOf("application/json", "text/plain", "application/octet-stream")) }) {
+                            Text("导入配置")
+                        }
+                    }
+                }
+            }
+            item {
+                DockCard {
                     GroupTitle("关于 GitDock")
                     Hint("版本 ${BuildConfig.VERSION_NAME}（${BuildConfig.VERSION_CODE}）")
                     if (BuildConfig.TEMPORARY_SIGNING) Hint("临时测试签名，后续版本可能无法覆盖安装。")
@@ -92,7 +126,8 @@ fun SettingsScreen(model: GitDockViewModel, modifier: Modifier = Modifier) {
             }
         }
     }
-    if (mirror) MirrorPickerBottomSheet(preferences, { id, prefix -> model.settingsAction { setDownloadSource(id, prefix) } }, { mirror = false })
+    if (mirror) MirrorPickerBottomSheet(preferences, model::probeMirror,
+        { id, prefix -> model.settingsAction { setDownloadSource(id, prefix) } }, { mirror = false })
     if (token) TokenDialog(model, preferences.githubToken) { token = false }
     if (manageIgnored) AlertDialog(onDismissRequest = { manageIgnored = false }, title = { Text("已忽略的应用") }, text = {
         LazyColumn(Modifier.heightIn(max = 360.dp)) {
@@ -128,7 +163,7 @@ private fun TokenDialog(model: GitDockViewModel, initial: String, dismiss: () ->
     val scope = rememberCoroutineScope()
     AlertDialog(onDismissRequest = dismiss, title = { Text("GitHub Token") }, text = {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Hint("只需要读取公开信息的权限。Token 保存在本机应用数据中，留空保存即可清除。")
+            Hint("只需要读取公开信息的权限。Token 加密保存在本机，留空保存即可清除。")
             OutlinedTextField(value, { value = it; error = null }, singleLine = true, enabled = !checking,
                 visualTransformation = PasswordVisualTransformation(), label = { Text("个人访问令牌") })
             if (checking) LinearProgressIndicator(Modifier.fillMaxWidth())

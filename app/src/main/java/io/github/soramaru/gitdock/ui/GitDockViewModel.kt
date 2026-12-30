@@ -1,5 +1,7 @@
 package io.github.soramaru.gitdock.ui
 
+import android.app.Activity
+import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
@@ -8,6 +10,7 @@ import androidx.lifecycle.viewmodel.viewModelFactory
 import io.github.soramaru.gitdock.AppContainer
 import io.github.soramaru.gitdock.data.discovery.InstalledAppInfo
 import io.github.soramaru.gitdock.data.download.DownloadStatus
+import io.github.soramaru.gitdock.data.download.MirrorProbeResult
 import io.github.soramaru.gitdock.data.local.TrackedRepoEntity
 import io.github.soramaru.gitdock.data.preferences.UserPreferences
 import io.github.soramaru.gitdock.data.preferences.UserPreferencesRepository
@@ -15,7 +18,9 @@ import io.github.soramaru.gitdock.data.remote.ReleaseAsset
 import io.github.soramaru.gitdock.data.repository.RemovedRepo
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
@@ -26,7 +31,13 @@ data class Notice(val message: String, val undo: RemovedRepo? = null)
 class GitDockViewModel(container: AppContainer) : ViewModel() {
     private val repository = container.repository
     private val settings = container.preferences
+    private val catalogs = container.catalogs
+    private val backup = container.backup
+    private val mirrorHealth = container.mirrorHealth
     val downloads = container.downloads
+    val catalogCount = catalogs.count
+    private val updatingCatalogState = MutableStateFlow(false)
+    val updatingCatalog = updatingCatalogState.asStateFlow()
     val preferences = settings.values.stateIn(viewModelScope, SharingStarted.Eagerly, UserPreferences())
     val repos = repository.repos.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
     val scanning = repository.scanning
@@ -38,7 +49,50 @@ class GitDockViewModel(container: AppContainer) : ViewModel() {
 
     init {
         viewModelScope.launch { repository.messages.collect { notice(it) } }
+        perform { catalogs.entries() }
         perform { repository.start { notice(it) } }
+    }
+
+    suspend fun probeMirror(id: String, prefix: String): MirrorProbeResult = mirrorHealth.probe(id, prefix)
+
+    fun updateCatalog() = perform {
+        if (!updatingCatalogState.compareAndSet(expect = false, update = true)) return@perform
+        try {
+            val count = catalogs.refreshRemoteCatalog(settings.values.first())
+            notice("应用映射库已更新，共 $count 条")
+        } catch (failure: CancellationException) {
+            throw failure
+        } catch (_: Exception) {
+            notice("映射库更新失败，已保留现有映射库")
+        } finally {
+            updatingCatalogState.value = false
+        }
+    }
+
+    fun exportBackup(uri: Uri) = perform {
+        backup.exportTo(uri)
+        notice("备份已导出，不包含 GitHub Token")
+    }
+
+    fun importBackup(uri: Uri) = perform {
+        val result = try {
+            backup.importFrom(uri)
+        } catch (failure: CancellationException) {
+            throw failure
+        } catch (failure: IllegalArgumentException) {
+            notice(failure.message ?: "备份文件格式不正确")
+            return@perform
+        } catch (failure: IllegalStateException) {
+            notice(failure.message ?: "无法导入备份")
+            return@perform
+        } catch (_: java.io.IOException) {
+            notice("无法读取备份文件，请重新选择")
+            return@perform
+        }
+        val applied = if (result.preferencesApplied) "已恢复设置" else "未改动设置"
+        notice("导入完成：新增 ${result.addedRepos}，更新 ${result.updatedRepos}，跳过非 GitHub ${result.skippedNonGitHub}，恢复忽略 ${result.restoredIgnored}；$applied")
+        repository.syncOnlineCatalogPreference()
+        repository.checkAll()
     }
 
     fun refreshInstalledVersions() = perform { repository.refreshInstalledVersions() }
@@ -73,6 +127,15 @@ class GitDockViewModel(container: AppContainer) : ViewModel() {
     }
 
     fun retryDownload(id: String) = withDownloadSource { downloads.retry(id, it) }
+
+    fun retryDownloadFrom(id: String, source: String, prefix: String?) = withDownloadSource { current ->
+        downloads.retry(id, current.copy(downloadSourceId = source, customMirrorPrefix = prefix?.trim() ?: current.customMirrorPrefix))
+    }
+
+    fun installDownload(activity: Activity, status: DownloadStatus.Completed, repoKey: String) = perform {
+        val expected = repository.observe(repoKey).first()?.packageName
+        downloads.install(activity, status, expected)?.let(::notice)
+    }
 
     private fun withDownloadSource(action: (UserPreferences) -> Unit) = perform {
         try {

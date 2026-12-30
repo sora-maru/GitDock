@@ -167,5 +167,6 @@ private fun ReleaseDownloads(repo: TrackedRepoEntity, tag: String?, assetsJson: 
             }
         }
     }
-    if (mirrors) MirrorPickerBottomSheet(preferences, { id, prefix -> model.settingsAction { setDownloadSource(id, prefix) } }, { mirrors = false })
+    if (mirrors) MirrorPickerBottomSheet(preferences, model::probeMirror,
+        { id, prefix -> model.settingsAction { setDownloadSource(id, prefix) } }, { mirrors = false })
 }

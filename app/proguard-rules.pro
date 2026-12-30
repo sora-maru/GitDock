@@ -1,0 +1,16 @@
+-keepattributes SourceFile,LineNumberTable,Signature,*Annotation*,InnerClasses,EnclosingMethod
+
+-keep @kotlinx.serialization.Serializable class io.github.soramaru.gitdock.** { *; }
+-keep class io.github.soramaru.gitdock.**$$serializer { *; }
+-if @kotlinx.serialization.Serializable class io.github.soramaru.gitdock.**
+-keep class <1>$Companion { *; }
+
+-keep @androidx.room.Database class io.github.soramaru.gitdock.** { *; }
+-keep @androidx.room.Dao interface io.github.soramaru.gitdock.** { *; }
+-keep @androidx.room.Entity class io.github.soramaru.gitdock.** { *; }
+-keep class io.github.soramaru.gitdock.data.local.GitDockDatabase_Impl { *; }
+
+-dontwarn org.conscrypt.**
+-dontwarn org.bouncycastle.**
+-dontwarn org.openjsse.**
+-dontwarn javax.annotation.**

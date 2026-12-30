@@ -58,7 +58,8 @@ fun DownloadsScreen(model: GitDockViewModel, modifier: Modifier = Modifier) {
             }
         }
     }
-    if (mirrors) MirrorPickerBottomSheet(preferences, { id, prefix -> model.settingsAction { setDownloadSource(id, prefix) } }, { mirrors = false })
+    if (mirrors) MirrorPickerBottomSheet(preferences, model::probeMirror,
+        { id, prefix -> model.settingsAction { setDownloadSource(id, prefix) } }, { mirrors = false })
     val item = deleting?.let(tasks::get)
     if (item != null) AlertDialog(onDismissRequest = { deleting = null }, title = { Text("删除 APK 文件？") }, text = { Text(item.filename) },
         confirmButton = { TextButton(onClick = { deleting = null; model.deleteDownload(item.id) }) { Text("删除") } },

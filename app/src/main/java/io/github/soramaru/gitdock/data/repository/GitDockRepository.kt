@@ -181,8 +181,12 @@ class GitDockRepository(
         try {
             preferences.setOnlineCatalog(enabled)
         } finally {
-            onlineJob.setEnabled(preferences.values.first().enableOnlineCatalogMatch)
+            syncOnlineCatalogPreference()
         }
+    }
+
+    suspend fun syncOnlineCatalogPreference() {
+        onlineJob.setEnabled(preferences.values.first().enableOnlineCatalogMatch)
     }
 
     private suspend fun saveMatches(
@@ -318,7 +322,9 @@ class GitDockRepository(
             val token = preferences.values.first().githubToken
             val result = api.latest(snapshot, token)
             database.withTransaction {
-                val current = tracked.get(key)?.takeIf { it.addedAt == snapshot.addedAt } ?: return@withTransaction
+                val current = tracked.get(key)?.takeIf {
+                    it.addedAt == snapshot.addedAt && it.includePrerelease == snapshot.includePrerelease
+                } ?: return@withTransaction
                 val updated = when (result) {
                     is GitHubResult.Success -> current.withRelease(result.value, result.etag)
                     is GitHubResult.NotModified -> current.copy(checkStatus = resolvedStatus(current), lastError = null)

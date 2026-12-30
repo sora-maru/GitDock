@@ -18,7 +18,7 @@ jobs:
       signing: ${{ steps.apk.outputs.signing }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
@@ -49,6 +49,20 @@ jobs:
           fi
           unset KEYSTORE_BASE64
           gradle assembleRelease --stacktrace
+      - name: 汇总 APK 体积
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            echo '### APK 体积'
+            echo '| 构建类型 | 字节 | MB |'
+            echo '| --- | ---: | ---: |'
+            for variant in debug release; do
+              bytes=$(stat -c '%s' "app/build/outputs/apk/$variant/app-$variant.apk")
+              mb=$(awk -v bytes="$bytes" 'BEGIN { printf "%.2f", bytes / 1000000 }')
+              printf '| %s | %s | %s |\n' "$variant" "$bytes" "$mb"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
           name: GitDock-debug

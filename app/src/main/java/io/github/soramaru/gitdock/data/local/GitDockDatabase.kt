@@ -68,6 +68,23 @@ data class ReleaseCacheEntity(
     val cachedAt: Long,
 )
 
+@Entity(tableName = "online_lookup_cache")
+data class OnlineLookupCacheEntity(
+    @PrimaryKey val packageName: String,
+    val owner: String?,
+    val repo: String?,
+    val source: String,
+    val checkedAt: Long,
+)
+
+@Dao
+interface OnlineLookupCacheDao {
+    @Query("SELECT * FROM online_lookup_cache WHERE packageName = :packageName")
+    suspend fun get(packageName: String): OnlineLookupCacheEntity?
+    @Upsert
+    suspend fun save(item: OnlineLookupCacheEntity)
+}
+
 @Dao
 interface TrackedRepoDao {
     @Query("SELECT * FROM tracked_repos ORDER BY addedAt DESC, repoKey")
@@ -112,16 +129,27 @@ interface ReleaseCacheDao {
     suspend fun delete(key: String)
 }
 
-internal val migration1To2 = object : Migration(1, 2) {
+internal val MIGRATION_1_2 = object : Migration(1, 2) {
     override fun migrate(db: SupportSQLiteDatabase) {
         db.execSQL("ALTER TABLE tracked_repos ADD COLUMN discoveredPackageName TEXT")
         db.execSQL("UPDATE tracked_repos SET discoveredPackageName = packageName WHERE source = 'AUTO_SCAN' AND autoLink = 1")
     }
 }
 
-@Database(entities = [TrackedRepoEntity::class, IgnoredDiscoveryEntity::class, ReleaseCacheEntity::class], version = 2, exportSchema = false)
+internal val MIGRATION_2_3 = object : Migration(2, 3) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("CREATE TABLE IF NOT EXISTS online_lookup_cache (packageName TEXT NOT NULL PRIMARY KEY, owner TEXT, repo TEXT, source TEXT NOT NULL, checkedAt INTEGER NOT NULL)")
+    }
+}
+
+@Database(
+    entities = [TrackedRepoEntity::class, IgnoredDiscoveryEntity::class, ReleaseCacheEntity::class, OnlineLookupCacheEntity::class],
+    version = 3,
+    exportSchema = false,
+)
 abstract class GitDockDatabase : RoomDatabase() {
     abstract fun trackedRepos(): TrackedRepoDao
     abstract fun ignoredDiscoveries(): IgnoredDiscoveryDao
     abstract fun releaseCache(): ReleaseCacheDao
+    abstract fun onlineLookupCache(): OnlineLookupCacheDao
 }

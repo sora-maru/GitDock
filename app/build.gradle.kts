@@ -40,6 +40,9 @@ android {
     }
     buildTypes {
         release {
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
             signingConfig = signingConfigs.getByName(if (useReleaseKey) "release" else "debug")
             buildConfigField("boolean", "TEMPORARY_SIGNING", (!useReleaseKey).toString())
         }
@@ -88,6 +91,7 @@ dependencies {
     ksp(libs.room.compiler)
     implementation(libs.androidx.datastore)
     implementation(libs.okhttp.client)
+    implementation(libs.jsoup)
     implementation(libs.serialization.json)
     implementation(libs.coroutines.android)
     implementation(libs.coil.compose)
