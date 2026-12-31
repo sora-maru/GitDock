@@ -54,6 +54,13 @@ data class BackupRepo(
     val includePrerelease: Boolean = false,
     val autoLink: Boolean = true,
     val customDisplayName: Boolean = false,
+    val isPrivate: Boolean = false,
+)
+
+internal fun TrackedRepoEntity.mergeIdentity(imported: BackupRepo): TrackedRepoEntity = copy(
+    displayName = if (customDisplayName && !imported.customDisplayName) displayName else imported.displayName,
+    customDisplayName = customDisplayName || imported.customDisplayName,
+    isPrivate = isPrivate || imported.isPrivate,
 )
 
 @Serializable
@@ -176,7 +183,7 @@ class BackupManager(
         val backup = database.withTransaction {
             GitDockBackup(exportedAt = System.currentTimeMillis(), repos = tracked.getAll().map {
                 BackupRepo(it.owner, it.repo, it.displayName, it.packageName, it.discoveredPackageName,
-                    it.source, it.includePrerelease, it.autoLink, it.customDisplayName)
+                    it.source, it.includePrerelease, it.autoLink, it.customDisplayName, it.isPrivate)
             }, ignored = ignored.getAll().map {
                 BackupIgnored(it.packageName, it.repoKey, it.appName, it.ignoredAt)
             }, preferences = preferences)
@@ -210,16 +217,15 @@ class BackupManager(
                 tracked.save(TrackedRepoEntity(key, repo.owner, repo.repo, repo.displayName,
                     avatarUrl = "https://github.com/${repo.owner}.png", packageName = repo.packageName, source = repo.source,
                     includePrerelease = repo.includePrerelease, autoLink = repo.autoLink, discoveredPackageName = repo.discoveredPackageName,
-                    customDisplayName = repo.customDisplayName))
+                    customDisplayName = repo.customDisplayName, isPrivate = repo.isPrivate))
                 added++
             } else {
                 val native = parsed.isNative
                 val name = if (native) repo.packageName else repo.packageName ?: current.packageName
                 val packageChanged = name != current.packageName
                 val prereleaseChanged = native && repo.includePrerelease != current.includePrerelease
-                val merged = current.copy(
-                    displayName = repo.displayName, packageName = name,
-                    customDisplayName = repo.customDisplayName,
+                val merged = current.mergeIdentity(repo).copy(
+                    packageName = name,
                     installedVersionName = current.installedVersionName.takeUnless { packageChanged },
                     installedVersionCode = current.installedVersionCode.takeUnless { packageChanged },
                     discoveredPackageName = if (native) repo.discoveredPackageName else current.discoveredPackageName,

@@ -6,9 +6,11 @@ import io.github.soramaru.gitdock.data.backup.BackupRepo
 import io.github.soramaru.gitdock.data.backup.GitDockBackup
 import io.github.soramaru.gitdock.data.backup.ImportSummary
 import io.github.soramaru.gitdock.data.backup.encodeBackup
+import io.github.soramaru.gitdock.data.backup.mergeIdentity
 import io.github.soramaru.gitdock.data.backup.parseImportJson
 import io.github.soramaru.gitdock.data.backup.restorePreferences
 import io.github.soramaru.gitdock.data.local.RepoSource
+import io.github.soramaru.gitdock.data.local.TrackedRepoEntity
 import io.github.soramaru.gitdock.data.preferences.ThemeMode
 import io.github.soramaru.gitdock.data.preferences.InstallMode
 import io.github.soramaru.gitdock.data.preferences.UserPreferences
@@ -45,7 +47,7 @@ class BackupManagerTest {
             lastNotifiedUpdatesSignature = "example/project=v1")
         val backup = GitDockBackup(exportedAt = 123, repos = listOf(
             BackupRepo("example", "project", "应用", "app.example", "app.original", RepoSource.AUTO_SCAN,
-                includePrerelease = true, autoLink = false, customDisplayName = true),
+                includePrerelease = true, autoLink = false, customDisplayName = true, isPrivate = true),
         ), ignored = listOf(BackupIgnored("app.ignored", "example/ignored", "已忽略", 456)),
             preferences = BackupPreferences.from(settings))
         val json = encodeBackup(backup)
@@ -74,6 +76,19 @@ class BackupManagerTest {
         assertFalse(settings.dynamicColor)
         assertThrows(IllegalStateException::class.java) {
             parseImportJson(raw.replace("dynamicColor\":false", "backgroundCheckIntervalHours\":5"))
+        }
+    }
+
+    @Test fun legacyAndObtainiumImportsCannotOverwriteCustomNameOrDowngradePrivacy() {
+        val current = TrackedRepoEntity("team/app", "team", "app", "本地名称", source = RepoSource.MANUAL,
+            customDisplayName = true, isPrivate = true)
+        val old = """{"schemaVersion":1,"exportedAt":1,"repos":[{"owner":"team","repo":"app","displayName":"Old"}]}"""
+        val obtainium = """{"apps":[{"url":"https://github.com/team/app","name":"Imported"}]}"""
+        listOf(old, obtainium).forEach { raw ->
+            val imported = parseImportJson(raw).backup.repos.single()
+            assertEquals(current, current.mergeIdentity(imported))
+            val explicit = imported.copy(displayName = "自定义", customDisplayName = true)
+            assertEquals("自定义", current.mergeIdentity(explicit).displayName)
         }
     }
 

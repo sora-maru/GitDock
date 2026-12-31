@@ -3,7 +3,7 @@
 -keep @kotlinx.serialization.Serializable class io.github.soramaru.gitdock.** { *; }
 -keep class io.github.soramaru.gitdock.**$$serializer { *; }
 -if @kotlinx.serialization.Serializable class io.github.soramaru.gitdock.**
--keep class <1>$Companion { *; }
+-keep class io.github.soramaru.gitdock.<1>$Companion { *; }
 
 -keep @androidx.room.Database class io.github.soramaru.gitdock.** { *; }
 -keep @androidx.room.Dao interface io.github.soramaru.gitdock.** { *; }

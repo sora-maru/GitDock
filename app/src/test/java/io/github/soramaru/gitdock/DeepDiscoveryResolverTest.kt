@@ -2,6 +2,7 @@ package io.github.soramaru.gitdock
 
 import io.github.soramaru.gitdock.data.discovery.DeepDiscoveryResolver
 import io.github.soramaru.gitdock.data.discovery.InstalledAppInfo
+import io.github.soramaru.gitdock.data.discovery.verifiedFor
 import io.github.soramaru.gitdock.data.local.ApkScanCacheDao
 import io.github.soramaru.gitdock.data.local.ApkScanCacheEntity
 import io.github.soramaru.gitdock.data.preferences.UserPreferences
@@ -30,6 +31,10 @@ class DeepDiscoveryResolverTest {
         var entry: ApkScanCacheEntity? = null
         override suspend fun get(packageName: String) = entry?.takeIf { it.packageName == packageName }
         override suspend fun save(item: ApkScanCacheEntity) { entry = item }
+        override suspend fun setVerification(name: String, modified: Long, verified: Long) {
+            if (get(name)?.apkLastModified == modified) entry = entry?.copy(verifiedLastModified = verified)
+        }
+        override suspend fun invalidateVerification() { entry = entry?.copy(verifiedLastModified = 0L) }
     }
 
     @Before fun start() {
@@ -51,8 +56,8 @@ class DeepDiscoveryResolverTest {
         }
     }
 
-    private fun release(list: Boolean = false) {
-        val json = """{"id":1,"tag_name":"1","assets":[{"name":"app.APK","browser_download_url":"https://example.org/app.apk"}]}"""
+    private fun release(list: Boolean = false, prerelease: Boolean = false) {
+        val json = """{"id":1,"tag_name":"1","prerelease":$prerelease,"assets":[{"name":"app.APK","browser_download_url":"https://example.org/app.apk"}]}"""
         server.enqueue(MockResponse().setBody(if (list) "[$json]" else json))
     }
 
@@ -61,6 +66,7 @@ class DeepDiscoveryResolverTest {
         release()
         val result = resolver.resolve(listOf(app), settings).single()
         assertTrue(result.automatic)
+        assertEquals("1", result.automaticProbe?.release?.tagName)
         assertEquals(calendar, result.candidates.single().repoKey)
         assertEquals(123L, cache.entry?.apkLastModified)
         writeApk("no links")
@@ -75,10 +81,70 @@ class DeepDiscoveryResolverTest {
         release()
         val result = resolver.resolve(listOf(app), settings).single()
         assertFalse(result.automatic)
+        assertTrue(result.incomplete)
         assertEquals(setOf("team/one", "team/two"), result.candidates.map { it.repoKey }.toSet())
         assertEquals(2, server.requestCount)
         writeApk("https://github.com/team/one")
         assertFalse(resolver.resolve(listOf(app.copy(lastUpdateTime = 456)), settings).single().automatic)
+    }
+
+    @Test fun unrelatedShizukuReleaseNeedsReviewEvenWithApkAsset() = runBlocking {
+        writeApk("https://github.com/RikkaApps/Shizuku/releases/latest")
+        release()
+        val result = resolver.resolve(listOf(app), settings).single()
+        assertFalse(result.automatic)
+        assertEquals("rikkaapps/shizuku", result.candidates.single().repoKey)
+    }
+
+    @Test fun unverifiedThirdCompetitorPreventsAutomaticBinding() = runBlocking {
+        writeApk("https://api.github.com/repos/$calendar/releases/latest https://github.com/team/one https://github.com/team/two")
+        release()
+        server.enqueue(MockResponse().setBody("""{"id":2,"tag_name":"v2"}"""))
+        val result = resolver.resolve(listOf(app), settings).single()
+        assertEquals(calendar, result.candidates.single().repoKey)
+        assertTrue(result.incomplete)
+        assertFalse(result.automatic)
+        assertEquals(2, server.requestCount)
+    }
+
+    @Test fun ignoresOnlyTheSpecificPackageAndRepositoryBeforeRanking() = runBlocking {
+        writeApk("https://api.github.com/repos/$calendar/releases/latest https://github.com/team/one/releases")
+        val skipped = setOf(app.packageName to calendar)
+        release()
+        val result = resolver.resolve(listOf(app), settings, ignored = skipped).single()
+        assertEquals("team/one", result.candidates.single().repoKey)
+        assertFalse(result.automatic)
+        assertEquals("/repos/team/one/releases/latest", server.takeRequest().path)
+        assertFalse(resolver.resolve(listOf(app.copy(lastUpdateTime = 222)), settings, ignored = skipped).single().automatic)
+        release()
+        val other = app.copy(packageName = "com.other.calendar")
+        val otherResult = resolver.resolve(listOf(other), settings, ignored = skipped).single()
+        assertTrue(otherResult.candidates.any { it.repoKey == calendar })
+    }
+
+    @Test fun extractionAloneIsNotVerificationAndFailedProbeCanRetry() = runBlocking {
+        writeApk("https://api.github.com/repos/$calendar/releases/latest")
+        server.enqueue(MockResponse().setResponseCode(500))
+        assertTrue(resolver.resolve(listOf(app), settings).single().incomplete)
+        val entry = requireNotNull(cache.entry)
+        assertFalse(entry.verifiedFor(app))
+        cache.setVerification(app.packageName, app.lastUpdateTime, app.lastUpdateTime)
+        val verified = requireNotNull(cache.entry)
+        assertTrue(verified.verifiedFor(app))
+        assertFalse(verified.verifiedFor(app.copy(lastUpdateTime = 500)))
+        writeApk("no longer readable")
+        release()
+        assertTrue(resolver.resolve(listOf(app), settings).single().automatic)
+        assertEquals(2, server.requestCount)
+    }
+
+    @Test fun prereleaseOnlyIsNeverAddedAsStable() = runBlocking {
+        writeApk("https://api.github.com/repos/$calendar/releases/latest")
+        server.enqueue(MockResponse().setResponseCode(404))
+        release(list = true, prerelease = true)
+        val result = resolver.resolve(listOf(app), settings).single()
+        assertFalse(result.automatic)
+        assertTrue(result.candidates.single().includePrerelease)
     }
 
     @Test fun githubPackageFallsBackOn404AndRequiresApk() = runBlocking {
@@ -102,6 +168,7 @@ class DeepDiscoveryResolverTest {
         release()
         val result = resolver.resolve(listOf(app), options).single()
         assertTrue(result.automatic)
+        assertTrue(result.candidates.single().isPrivate)
         assertEquals(calendar, result.candidates.single().repoKey)
         val request = server.takeRequest()
         assertEquals("/user/repos", request.requestUrl?.encodedPath)
@@ -110,6 +177,7 @@ class DeepDiscoveryResolverTest {
         server.enqueue(MockResponse().setBody(account))
         val partial = resolver.resolve(listOf(app.copy(packageName = "com.nico.calendar")), options).single()
         assertFalse(partial.automatic)
+        assertTrue(partial.candidates.single().isPrivate)
         assertEquals(calendar, partial.candidates.single().repoKey)
     }
 

@@ -22,6 +22,7 @@ fun EditRepoDialog(repo: TrackedRepoEntity, model: GitDockViewModel, onDismiss: 
     var saving by remember { mutableStateOf(false) }
     var failure by remember { mutableStateOf<String?>(null) }
     val parsed = remember(input) { GitHubUrlParser.parse(input) }
+    val nameChanged = name.trim() != repo.displayName.trim()
     val scope = rememberCoroutineScope()
     AlertDialog(onDismissRequest = { if (!saving) onDismiss() }, title = { Text("编辑仓库") }, text = {
         Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -29,6 +30,9 @@ fun EditRepoDialog(repo: TrackedRepoEntity, model: GitDockViewModel, onDismiss: 
                 modifier = Modifier.fillMaxWidth(), label = { Text("自定义显示名称") },
                 placeholder = { Text(parsed?.repo ?: "默认仓库名") })
             TextButton(onClick = { name = "" }, enabled = !saving && name.isNotEmpty()) { Text("恢复默认名") }
+            if (!nameChanged && !repo.customDisplayName && parsed != null && parsed.key != repo.repoKey) {
+                Hint("换链后将使用新仓库的默认名称")
+            }
             OutlinedTextField(input, { input = it; failure = null }, enabled = !saving, singleLine = true,
                 modifier = Modifier.fillMaxWidth(), label = { Text("GitHub 链接或 owner/repo") }, isError = parsed == null,
                 supportingText = { Text(parsed?.let { "${it.owner} / ${it.repo}" } ?: "请输入有效的 GitHub 仓库地址") })

@@ -1,6 +1,7 @@
 package io.github.soramaru.gitdock.data.discovery
 
 import io.github.soramaru.gitdock.domain.RepoCoordinates
+import io.github.soramaru.gitdock.data.remote.GitHubRelease
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
@@ -14,7 +15,11 @@ data class KnownApp(
     val aliases: List<String> = emptyList(),
 )
 
-data class DiscoveryMatch(val app: InstalledAppInfo, val coordinates: RepoCoordinates, val displayName: String)
+data class DiscoveryMatch(
+    val app: InstalledAppInfo, val coordinates: RepoCoordinates, val displayName: String,
+    val isPrivate: Boolean = false, val includePrerelease: Boolean = false,
+    val release: GitHubRelease? = null, val etag: String? = null,
+)
 data class DiscoveryResult(
     val installed: List<InstalledAppInfo>,
     val matches: List<DiscoveryMatch>,

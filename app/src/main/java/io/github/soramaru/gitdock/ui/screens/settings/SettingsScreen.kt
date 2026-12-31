@@ -49,6 +49,7 @@ import kotlinx.coroutines.launch
 fun SettingsScreen(model: GitDockViewModel, onOpen: (String) -> Unit, modifier: Modifier = Modifier) {
     val preferences by model.preferences.collectAsStateWithLifecycle()
     val ignored by model.ignored.collectAsStateWithLifecycle(initialValue = emptyList())
+    val ignoredCandidates by model.ignoredCandidateCount.collectAsStateWithLifecycle(initialValue = 0)
     val latest by model.rateLimit.collectAsStateWithLifecycle()
     val catalogCount by model.catalogCount.collectAsStateWithLifecycle()
     val updatingCatalog by model.updatingCatalog.collectAsStateWithLifecycle()
@@ -91,7 +92,7 @@ fun SettingsScreen(model: GitDockViewModel, onOpen: (String) -> Unit, modifier: 
                     }
                     Action(Icons.Default.CloudSync, if (updatingCatalog) "正在更新映射库…" else "更新内置应用映射库",
                         catalogCount?.let { "当前共 $it 条映射" } ?: "尚未读取应用映射库", !updatingCatalog) { model.updateCatalog() }
-                    Action(Icons.Default.Block, "已忽略的应用", "共 ${ignored.size} 项 · 管理与恢复") { manageIgnored = true }
+                    Action(Icons.Default.Block, "已忽略的应用与候选", "${ignored.size} 个应用 · $ignoredCandidates 个候选") { manageIgnored = true }
                 }
             }
             item {
@@ -159,14 +160,15 @@ fun SettingsScreen(model: GitDockViewModel, onOpen: (String) -> Unit, modifier: 
     if (token) TokenDialog(model, preferences.githubToken) { token = false }
     if (manageIgnored) AlertDialog(onDismissRequest = { manageIgnored = false }, title = { Text("已忽略的应用") }, text = {
         LazyColumn(Modifier.heightIn(max = 360.dp)) {
-            if (ignored.isEmpty()) item { Hint("没有已忽略的应用。") }
+            if (ignoredCandidates > 0) item { Hint("已单独忽略 $ignoredCandidates 个候选，全部清空后可重新发现。") }
+            if (ignored.isEmpty() && ignoredCandidates == 0) item { Hint("没有已忽略的应用。") }
             items(ignored, key = { it.packageName }) { ignoredItem ->
                 ListItem(headlineContent = { Text(ignoredItem.appName) }, supportingContent = { Hint(ignoredItem.packageName) },
                     trailingContent = { TextButton(onClick = { model.restore(ignoredItem.packageName) }) { Text("恢复") } })
             }
         }
     }, confirmButton = { TextButton(onClick = { manageIgnored = false }) { Text("完成") } },
-        dismissButton = { TextButton(enabled = ignored.isNotEmpty(), onClick = { model.clearIgnored() }) { Text("全部清空") } })
+        dismissButton = { TextButton(enabled = ignored.isNotEmpty() || ignoredCandidates > 0, onClick = { model.clearIgnored() }) { Text("全部清空") } })
     if (confirmClear) AlertDialog(onDismissRequest = { confirmClear = false }, title = { Text("清理已下载的 APK？") },
         text = { Text("不会影响正在下载的任务或已经安装的应用。") },
         confirmButton = { TextButton(onClick = { confirmClear = false; model.clearDownloads() }) { Text("清理") } },

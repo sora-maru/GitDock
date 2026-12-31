@@ -7,6 +7,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.test.runCurrent
@@ -16,6 +17,32 @@ import org.junit.Assert.assertFalse
 import org.junit.Test
 
 class OnlineMatchJobTest {
+    @Test fun credentialChangeWaitsForBothBackgroundAndManualScans() = runTest {
+        val scans = OnlineMatchJob(backgroundScope)
+        val finished = mutableSetOf<String>()
+        val backgroundStarted = CompletableDeferred<Unit>()
+        val manualStarted = CompletableDeferred<Unit>()
+        scans.start {
+            backgroundStarted.complete(Unit)
+            try { awaitCancellation() } finally { finished.add("background") }
+        }
+        val manual = launch {
+            scans.manual { epoch ->
+                assertEquals(0L, epoch)
+                manualStarted.complete(Unit)
+                try { awaitCancellation() } finally { finished.add("manual") }
+            }
+        }
+        backgroundStarted.await()
+        manualStarted.await()
+        scans.rotateCredentials {
+            assertEquals(setOf("manual", "background"), finished)
+            assertEquals(1L, scans.credentialEpoch)
+        }
+        manual.join()
+        assertEquals(1L, scans.manual { it })
+    }
+
     @OptIn(ExperimentalCoroutinesApi::class)
     @Test fun disablingCancelsInFlightAndQueuedMatches() = runTest {
         val job = OnlineMatchJob(backgroundScope)

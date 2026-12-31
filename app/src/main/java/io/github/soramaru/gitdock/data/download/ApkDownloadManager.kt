@@ -56,10 +56,22 @@ data class DownloadTask(
     val originalUrl: String? = null,
     val expectedPackageName: String? = null,
     val expectedSize: Long = -1,
+    val isPrivate: Boolean = false,
+    val assetId: Long = 0L,
 ) {
-    internal fun downloadUrl(settings: UserPreferences): String = MirrorUrlBuilder.build(
-        requireNotNull(originalUrl) { "没有可用的原始下载链接" }, settings.downloadSourceId, settings.customMirrorPrefix,
+    internal fun sources(settings: UserPreferences) = mirrorCandidates(
+        requireNotNull(originalUrl) { "没有可用的原始下载链接" }, settings, isPrivate,
     )
+
+    internal fun downloadUrl(settings: UserPreferences): String = sources(settings).first().url
+
+    internal fun request(url: String, token: String): Request.Builder {
+        if (!isPrivate || assetId <= 0) return Request.Builder().url(url)
+        if (token.isBlank()) throw DownloadFailure("私有仓库下载需要有效的 GitHub Token")
+        require(repoKey.matches(Regex("[A-Za-z0-9-]+/[A-Za-z0-9_.-]+")))
+        return Request.Builder().url("https://api.github.com/repos/$repoKey/releases/assets/$assetId")
+            .header("Authorization", "Bearer $token").header("Accept", "application/octet-stream")
+    }
 }
 
 internal fun archiveError(actual: String?, expected: String?): String? = when {
@@ -79,7 +91,17 @@ internal fun requireAssetSize(expected: Long, actual: Long) {
     }
 }
 
-class ApkDownloadManager(context: Context, private val http: OkHttpClient, private val scope: CoroutineScope) {
+class ApkDownloadManager(
+    context: Context, private val http: OkHttpClient, private val scope: CoroutineScope,
+    private val tokenProvider: suspend () -> String,
+) {
+    private val privateHttp = http.newBuilder().addNetworkInterceptor { chain ->
+        val request = chain.request()
+        val url = request.url
+        if (!url.isHttps || url.port != 443 || (url.host != "api.github.com" && url.host != "github.com" &&
+                !url.host.endsWith(".githubusercontent.com"))) throw DownloadFailure("私有仓库禁止使用非 GitHub 下载源")
+        chain.proceed(if (url.host == "api.github.com") request else request.newBuilder().removeHeader("Authorization").build())
+    }.build()
     private val app = context.applicationContext
     private val signatures = ApkSignatureVerifier(app.packageManager)
     private val mutableTasks = MutableStateFlow<Map<String, DownloadTask>>(emptyMap())
@@ -139,16 +161,17 @@ class ApkDownloadManager(context: Context, private val http: OkHttpClient, priva
         }
     }
 
-    fun start(repoKey: String, release: String, asset: ReleaseAsset, expectedPackageName: String?, settings: UserPreferences) {
+    fun start(repoKey: String, release: String, asset: ReleaseAsset, expectedPackageName: String?, settings: UserPreferences, isPrivate: Boolean) {
         val id = taskId(repoKey, release, asset)
-        enqueue(DownloadTask(id, repoKey, asset.name, DownloadStatus.Queued, asset.downloadUrl, expectedPackageName, asset.size), settings)
+        enqueue(DownloadTask(id, repoKey, asset.name, DownloadStatus.Queued, asset.downloadUrl, expectedPackageName,
+            asset.size, isPrivate || tasks.value[id]?.isPrivate == true, asset.id), settings)
     }
 
     @Synchronized
     private fun enqueue(initial: DownloadTask, settings: UserPreferences) {
         val id = initial.id
         if (jobs.containsKey(id)) return
-        val candidates = mirrorCandidates(requireNotNull(initial.originalUrl) { "没有可用的原始下载链接" }, settings)
+        val candidates = initial.sources(settings)
         publish(initial)
         val job = scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
             try {
@@ -176,10 +199,10 @@ class ApkDownloadManager(context: Context, private val http: OkHttpClient, priva
 
     fun cancel(id: String) { jobs[id]?.cancel() }
 
-    fun retry(id: String, settings: UserPreferences) {
+    fun retry(id: String, settings: UserPreferences, isPrivate: Boolean) {
         val task = tasks.value[id] ?: return
         if (task.status is DownloadStatus.Failed || task.status == DownloadStatus.Cancelled) {
-            enqueue(task.copy(status = DownloadStatus.Queued), settings)
+            enqueue(task.copy(status = DownloadStatus.Queued, isPrivate = isPrivate || task.isPrivate), settings)
         }
     }
 
@@ -221,7 +244,8 @@ class ApkDownloadManager(context: Context, private val http: OkHttpClient, priva
         while (true) {
             currentCoroutineContext().ensureActive()
             val offset = if (validator != null) part.length() else 0L
-            val request = Request.Builder().url(url).header("User-Agent", "GitDock-Android")
+            val token = if (task.isPrivate) tokenProvider() else ""
+            val request = task.request(url, token).header("User-Agent", "GitDock-Android")
                 .header("Accept-Encoding", "identity")
                 .apply {
                     if (offset > 0) {
@@ -230,7 +254,8 @@ class ApkDownloadManager(context: Context, private val http: OkHttpClient, priva
                     }
                 }.build()
             try {
-                return http.newCall(request).consume { response ->
+                val client = if (task.isPrivate) privateHttp else http
+                return client.newCall(request).consume { response ->
                     val partial = response.code == 206
                     if (partial && (offset == 0L || response.header("Content-Range")?.startsWith("bytes $offset-") != true)) {
                         throw DownloadFailure("下载源返回了错误的续传位置")

@@ -45,6 +45,7 @@ data class TrackedRepoEntity(
     val autoLink: Boolean = true,
     val discoveredPackageName: String? = null,
     @ColumnInfo(defaultValue = "0") val customDisplayName: Boolean = false,
+    @ColumnInfo(defaultValue = "0") val isPrivate: Boolean = false,
 )
 
 @Entity(tableName = "discovery_candidates", primaryKeys = ["packageName", "repoKey"])
@@ -57,7 +58,29 @@ data class DiscoveryCandidateEntity(
     val reason: String,
     val confidence: Int,
     val discoveredAt: Long = System.currentTimeMillis(),
+    @ColumnInfo(defaultValue = "0") val isPrivate: Boolean = false,
+    @ColumnInfo(defaultValue = "0") val includePrerelease: Boolean = false,
+    @ColumnInfo(defaultValue = "0") val apkLastModified: Long = 0L,
 )
+
+@Entity(tableName = "ignored_candidates", primaryKeys = ["packageName", "repoKey"])
+data class IgnoredCandidateEntity(
+    val packageName: String,
+    val repoKey: String,
+    val ignoredAt: Long = System.currentTimeMillis(),
+)
+
+@Dao
+interface IgnoredCandidateDao {
+    @Query("SELECT * FROM ignored_candidates")
+    suspend fun getAll(): List<IgnoredCandidateEntity>
+    @Query("SELECT COUNT(*) FROM ignored_candidates")
+    fun observeCount(): Flow<Int>
+    @Upsert
+    suspend fun save(item: IgnoredCandidateEntity)
+    @Query("DELETE FROM ignored_candidates")
+    suspend fun clear()
+}
 
 @Entity(tableName = "apk_scan_cache")
 data class ApkScanCacheEntity(
@@ -65,6 +88,7 @@ data class ApkScanCacheEntity(
     val apkLastModified: Long,
     val candidatesJson: String,
     val scannedAt: Long = System.currentTimeMillis(),
+    @ColumnInfo(defaultValue = "0") val verifiedLastModified: Long = 0L,
 )
 
 @Dao
@@ -73,6 +97,11 @@ interface ApkScanCacheDao {
     suspend fun get(packageName: String): ApkScanCacheEntity?
     @Upsert
     suspend fun save(item: ApkScanCacheEntity)
+    @Query("""UPDATE apk_scan_cache SET verifiedLastModified = :verified
+        WHERE packageName = :name AND apkLastModified = :modified AND verifiedLastModified != :verified""")
+    suspend fun setVerification(name: String, modified: Long, verified: Long)
+    @Query("UPDATE apk_scan_cache SET verifiedLastModified = 0")
+    suspend fun invalidateVerification()
 }
 
 @Dao
@@ -93,6 +122,8 @@ interface DiscoveryCandidateDao {
     suspend fun deletePackage(name: String)
     @Query("DELETE FROM discovery_candidates WHERE repoKey = :key")
     suspend fun deleteRepo(key: String)
+    @Query("DELETE FROM discovery_candidates WHERE isPrivate = 1")
+    suspend fun deletePrivate()
     @Query("""DELETE FROM discovery_candidates WHERE repoKey IN (SELECT repoKey FROM tracked_repos)
         OR packageName IN (SELECT packageName FROM tracked_repos WHERE packageName IS NOT NULL)
         OR packageName IN (SELECT packageName FROM ignored_discoveries)""")
@@ -199,19 +230,25 @@ internal val MIGRATION_2_3 = object : Migration(2, 3) {
 internal val MIGRATION_3_4 = object : Migration(3, 4) {
     override fun migrate(db: SupportSQLiteDatabase) {
         db.execSQL("ALTER TABLE tracked_repos ADD COLUMN customDisplayName INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE tracked_repos ADD COLUMN isPrivate INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("""CREATE TABLE IF NOT EXISTS ignored_candidates (
+            packageName TEXT NOT NULL, repoKey TEXT NOT NULL, ignoredAt INTEGER NOT NULL,
+            PRIMARY KEY(packageName, repoKey))""")
         db.execSQL("""CREATE TABLE IF NOT EXISTS discovery_candidates (
             packageName TEXT NOT NULL, repoKey TEXT NOT NULL, owner TEXT NOT NULL, repo TEXT NOT NULL,
             appName TEXT NOT NULL, reason TEXT NOT NULL, confidence INTEGER NOT NULL, discoveredAt INTEGER NOT NULL,
+            isPrivate INTEGER NOT NULL DEFAULT 0, includePrerelease INTEGER NOT NULL DEFAULT 0,
+            apkLastModified INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY(packageName, repoKey))""")
         db.execSQL("""CREATE TABLE IF NOT EXISTS apk_scan_cache (
             packageName TEXT NOT NULL PRIMARY KEY, apkLastModified INTEGER NOT NULL,
-            candidatesJson TEXT NOT NULL, scannedAt INTEGER NOT NULL)""")
+            candidatesJson TEXT NOT NULL, scannedAt INTEGER NOT NULL, verifiedLastModified INTEGER NOT NULL DEFAULT 0)""")
     }
 }
 
 @Database(
     entities = [TrackedRepoEntity::class, IgnoredDiscoveryEntity::class, ReleaseCacheEntity::class,
-        OnlineLookupCacheEntity::class, DiscoveryCandidateEntity::class, ApkScanCacheEntity::class],
+        OnlineLookupCacheEntity::class, DiscoveryCandidateEntity::class, ApkScanCacheEntity::class, IgnoredCandidateEntity::class],
     version = 4,
     exportSchema = false,
 )
@@ -221,5 +258,6 @@ abstract class GitDockDatabase : RoomDatabase() {
     abstract fun releaseCache(): ReleaseCacheDao
     abstract fun onlineLookupCache(): OnlineLookupCacheDao
     abstract fun discoveryCandidates(): DiscoveryCandidateDao
+    abstract fun ignoredCandidates(): IgnoredCandidateDao
     abstract fun apkScanCache(): ApkScanCacheDao
 }

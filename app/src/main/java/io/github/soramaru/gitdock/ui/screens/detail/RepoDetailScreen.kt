@@ -155,7 +155,8 @@ private fun ReleaseDownloads(repo: TrackedRepoEntity, tag: String?, assetsJson: 
     val choice = options.firstOrNull { it.asset.downloadUrl == selected } ?: recommended
     DockCard {
         Text("APK 下载", style = MaterialTheme.typography.titleLarge)
-        TextButton(onClick = { mirrors = true }) { Text("下载源：${MirrorPresets.find(preferences.downloadSourceId).label}") }
+        if (repo.isPrivate) Hint("私有仓库仅通过 GitHub 官方直链下载")
+        else TextButton(onClick = { mirrors = true }) { Text("下载源：${MirrorPresets.find(preferences.downloadSourceId).label}") }
         if (choice != null && tag != null) {
             Text(choice.asset.name, style = MaterialTheme.typography.titleSmall)
             Hint("${if (choice == recommended) "推荐 · " else ""}${choice.abi} · ${FormatUtils.bytes(choice.asset.size)}")
@@ -176,6 +177,6 @@ private fun ReleaseDownloads(repo: TrackedRepoEntity, tag: String?, assetsJson: 
             }
         }
     }
-    if (mirrors) MirrorPickerBottomSheet(preferences, model::probeMirror,
+    if (mirrors && !repo.isPrivate) MirrorPickerBottomSheet(preferences, model::probeMirror,
         { id, prefix -> model.settingsAction { setDownloadSource(id, prefix) } }, { mirrors = false })
 }

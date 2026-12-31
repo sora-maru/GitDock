@@ -7,6 +7,7 @@ import io.github.soramaru.gitdock.data.local.TrackedRepoEntity
 import io.github.soramaru.gitdock.data.remote.GitHubOwner
 import io.github.soramaru.gitdock.data.remote.GitHubRepository
 import io.github.soramaru.gitdock.data.repository.edited
+import io.github.soramaru.gitdock.data.repository.canonicalTarget
 import io.github.soramaru.gitdock.data.repository.requireFreeTarget
 import io.github.soramaru.gitdock.data.repository.withInstalledVersion
 import io.github.soramaru.gitdock.domain.RepoCoordinates
@@ -40,6 +41,34 @@ class RepoEditTest {
             packageName = "app.project", discoveredPackageName = "app.first", installedVersionCode = 5L,
             installedVersionName = "5", source = RepoSource.AUTO_SCAN, autoLink = false, addedAt = 123L,
             includePrerelease = true), moved)
+    }
+
+    @Test fun unchangedNameRetainsItsFlagAndSwitchingOnlyPrereleaseClearsEtag() {
+        val edited = original.edited(coords, original.displayName, true)
+        assertEquals(original.copy(releaseEtag = null, includePrerelease = true), edited)
+        val custom = original.copy(customDisplayName = true)
+        assertTrue(custom.edited(coords, custom.displayName, true).customDisplayName)
+    }
+
+    @Test fun redirectUsesCanonicalIdentityAndDefaultNameWhileCustomNamesSurvive() {
+        val alias = RepoCoordinates("old", "alias")
+        val remote = GitHubRepository("Canonical", GitHubOwner("Maker"), isPrivate = true)
+        val updated = original.edited(alias, original.displayName, false, remote)
+        assertEquals("maker/canonical", updated.repoKey)
+        assertEquals("Canonical", updated.displayName)
+        assertFalse(updated.customDisplayName)
+        assertTrue(updated.isPrivate)
+        val custom = original.copy(customDisplayName = true).edited(alias, original.displayName, false, remote)
+        assertEquals(original.displayName, custom.displayName)
+        assertTrue(custom.customDisplayName)
+        val occupied = setOf("maker/canonical")
+        assertThrows(IllegalStateException::class.java) { requireFreeTarget(canonicalTarget(alias, remote).key in occupied) }
+    }
+
+    @Test fun redirectBackToCurrentRepoDoesNotDropCache() {
+        val remote = GitHubRepository("project", GitHubOwner("team"))
+        val updated = original.edited(RepoCoordinates("old", "alias"), original.displayName, false, remote)
+        assertEquals(original, updated)
     }
 
     @Test fun refusesOccupiedDestination() {

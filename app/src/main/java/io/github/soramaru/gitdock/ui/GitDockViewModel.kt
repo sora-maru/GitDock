@@ -53,6 +53,7 @@ class GitDockViewModel(container: AppContainer) : ViewModel() {
     val scanning = repository.scanning
     val refreshing = repository.refreshing
     val ignored = repository.ignoredItems
+    val ignoredCandidateCount = repository.ignoredCandidateCount
     val rateLimit = repository.rateLimit
     private val noticeChannel = Channel<Notice>(Channel.BUFFERED)
     val notices = noticeChannel.receiveAsFlow()
@@ -181,7 +182,7 @@ class GitDockViewModel(container: AppContainer) : ViewModel() {
     fun clearIgnored() = perform { repository.clearIgnored(); notice("已清空忽略列表") }
 
     fun download(repo: TrackedRepoEntity, tag: String, asset: ReleaseAsset) = withDownloadSource {
-        downloads.start(repo.repoKey, tag, asset, repo.packageName, it)
+        downloads.start(repo.repoKey, tag, asset, repo.packageName, it, repo.isPrivate)
     }
 
     fun updateAll() = perform {
@@ -199,7 +200,7 @@ class GitDockViewModel(container: AppContainer) : ViewModel() {
                 when (downloads.tasks.value[id]?.status) {
                     DownloadStatus.Queued, is DownloadStatus.Downloading, is DownloadStatus.Completed -> existing++
                     else -> {
-                        downloads.start(repo.repoKey, tag, asset, repo.packageName, preferences)
+                        downloads.start(repo.repoKey, tag, asset, repo.packageName, preferences, repo.isPrivate)
                         queued++
                     }
                 }
@@ -215,10 +216,15 @@ class GitDockViewModel(container: AppContainer) : ViewModel() {
         })
     }
 
-    fun retryDownload(id: String) = withDownloadSource { downloads.retry(id, it) }
+    private fun retry(id: String, preferences: UserPreferences) {
+        val task = downloads.tasks.value[id] ?: return
+        downloads.retry(id, preferences, task.isPrivate || repos.value.any { it.repoKey == task.repoKey && it.isPrivate })
+    }
+
+    fun retryDownload(id: String) = withDownloadSource { retry(id, it) }
 
     fun retryDownloadFrom(id: String, source: String, prefix: String?) = withDownloadSource { current ->
-        downloads.retry(id, current.copy(downloadSourceId = source, customMirrorPrefix = prefix?.trim() ?: current.customMirrorPrefix))
+        retry(id, current.copy(downloadSourceId = source, customMirrorPrefix = prefix?.trim() ?: current.customMirrorPrefix))
     }
 
     fun installDownload(activity: Activity, status: DownloadStatus.Completed, repoKey: String) = perform {

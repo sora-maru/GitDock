@@ -1,9 +1,15 @@
 package io.github.soramaru.gitdock
 
 import io.github.soramaru.gitdock.data.remote.GitHubApiClient
+import io.github.soramaru.gitdock.data.remote.AnonymousDiscoveryBudget
+import io.github.soramaru.gitdock.data.remote.ApkReleaseProbe
 import io.github.soramaru.gitdock.data.remote.GitHubResult
 import io.github.soramaru.gitdock.data.repository.checkBatch
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.test.runTest
 import okhttp3.OkHttpClient
@@ -24,6 +30,53 @@ class GitHubApiClientTest {
     }
 
     @After fun stop() { server.shutdown() }
+
+    @Test fun anonymousBudgetIsAtomicRollingAndSurvivesRestart() = runBlocking {
+        var persisted = ""
+        fun budget() = AnonymousDiscoveryBudget({ persisted }, { persisted = it })
+        val current = budget()
+        val attempts = (1..50).map { async(Dispatchers.Default) { current.take(null, 100L) } }.awaitAll()
+        assertEquals(12, attempts.count { it })
+        val restarted = budget()
+        assertFalse(restarted.take(null, 3_600_099L))
+        assertTrue(restarted.take(null, 3_600_100L))
+    }
+
+    @Test fun each404FallbackCostsOneRequestAndUpdatesKeepTheirQuota() = runBlocking {
+        repeat(12) { server.enqueue(MockResponse().setResponseCode(404)) }
+        repeat(6) { index -> assertEquals(ApkReleaseProbe.ABSENT, api.hasApkRelease("owner", "repo$index", "")) }
+        server.enqueue(MockResponse().setBody("""{"id":7,"tag_name":"v7"}"""))
+        assertEquals(ApkReleaseProbe.RATE_LIMITED, api.hasApkRelease("owner", "extra", ""))
+        assertEquals(12, server.requestCount)
+        assertNull(api.activeLimit())
+        assertTrue(api.getLatestRelease("owner", "tracked") is GitHubResult.Success)
+        server.enqueue(MockResponse().setBody("""{"id":8,"tag_name":"v8"}"""))
+        assertEquals(ApkReleaseProbe.ABSENT, api.probeRelease("owner", "extra", "", force = true).status)
+        assertEquals(14, server.requestCount)
+    }
+
+    @Test fun lowRemainingQuotaStopsEvenTheFallbackButNotAuthenticatedDiscovery() = runBlocking {
+        server.enqueue(MockResponse().setResponseCode(404).setHeader("X-RateLimit-Remaining", "19"))
+        server.enqueue(MockResponse().setBody("""{"id":1,"tag_name":"1"}"""))
+        assertEquals(ApkReleaseProbe.RATE_LIMITED, api.hasApkRelease("owner", "app", ""))
+        assertEquals(1, server.requestCount)
+        assertEquals(ApkReleaseProbe.ABSENT, api.hasApkRelease("owner", "app", "sample"))
+        assertEquals(2, server.requestCount)
+    }
+
+    @Test fun concurrentProbesShareOneRequestAndResetSeparatesSessions() = runBlocking {
+        server.enqueue(MockResponse().setBodyDelay(150, TimeUnit.MILLISECONDS).setHeader("ETag", "first")
+            .setBody("""{"id":5,"tag_name":"v5","assets":[{"name":"test.apk","browser_download_url":"https://github.com/test.apk"}]}"""))
+        val results = List(8) { index -> async {
+            api.probeRelease(if (index % 2 == 0) "Owner" else "owner", "app", "sample", force = true)
+        } }.awaitAll()
+        assertTrue(results.all { it.status == ApkReleaseProbe.FOUND && it.etag == "first" && it.release?.id == 5L })
+        assertEquals(1, server.requestCount)
+        api.resetRateLimit()
+        server.enqueue(MockResponse().setBody("""{"id":6,"tag_name":"v6"}"""))
+        assertEquals(ApkReleaseProbe.ABSENT, api.hasApkRelease("owner", "app", "sample"))
+        assertEquals(2, server.requestCount)
+    }
 
     @Test fun decodesReleaseAndRevalidatesWithEtag() = runTest {
         server.enqueue(MockResponse().setHeader("ETag", "etag1").setHeader("X-RateLimit-Remaining", "52")

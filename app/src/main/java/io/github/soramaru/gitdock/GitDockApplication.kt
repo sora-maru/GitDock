@@ -15,6 +15,7 @@ import io.github.soramaru.gitdock.data.local.MIGRATION_2_3
 import io.github.soramaru.gitdock.data.local.MIGRATION_3_4
 import io.github.soramaru.gitdock.data.preferences.UserPreferencesRepository
 import io.github.soramaru.gitdock.data.remote.GitHubApiClient
+import io.github.soramaru.gitdock.data.remote.AnonymousDiscoveryBudget
 import io.github.soramaru.gitdock.data.repository.GitDockRepository
 import io.github.soramaru.gitdock.data.worker.UpdateScheduler
 import java.util.concurrent.TimeUnit
@@ -22,6 +23,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
@@ -41,10 +43,15 @@ class AppContainer(application: Application) {
     val catalogs = KnownAppsCatalogStore(application, catalogNetwork)
     val backup = BackupManager(database, preferences, application.contentResolver)
     val mirrorHealth = MirrorHealthChecker(network)
-    val repository = GitDockRepository(database, GitHubApiClient(apiNetwork),
+    private val budgetStore = application.getSharedPreferences("discovery_budget", android.content.Context.MODE_PRIVATE)
+    private val budget = AnonymousDiscoveryBudget({ budgetStore.getString("attempts", "").orEmpty() },
+        { attempts -> budgetStore.edit().putString("attempts", attempts).apply() })
+    val repository = GitDockRepository(database, GitHubApiClient(apiNetwork, budget = budget),
         AppDiscoveryEngine(InstalledAppsProvider(application), OnlineCatalogResolver(catalogNetwork, database.onlineLookupCache()), catalogs),
         preferences, scope)
-    val downloads = ApkDownloadManager(application, network.newBuilder().readTimeout(30, TimeUnit.SECONDS).build(), scope)
+    val downloads = ApkDownloadManager(application, network.newBuilder().readTimeout(30, TimeUnit.SECONDS).build(), scope) {
+        preferences.values.first().githubToken
+    }
 
     init {
         scope.launch(Dispatchers.IO) { preferences.migrateLegacyTokenIfNeeded() }

@@ -10,8 +10,13 @@ internal data class MirrorCandidate(val sourceId: String, val url: String)
 
 internal class DownloadFailure(override val message: String, val retryable: Boolean = false) : IOException(message)
 
-internal fun mirrorCandidates(original: String, settings: UserPreferences): List<MirrorCandidate> {
+internal fun mirrorCandidates(original: String, settings: UserPreferences, isPrivate: Boolean = false): List<MirrorCandidate> {
     val direct = MirrorUrlBuilder.build(original, "direct")
+    if (isPrivate) {
+        val url = direct.toHttpUrl()
+        require(url.host == "github.com" && url.port == 443) { "私有仓库仅支持 GitHub 官方直链" }
+        return listOf(MirrorCandidate("direct", direct))
+    }
     val selected = MirrorPresets.find(settings.downloadSourceId).id
     if (selected == "direct") return listOf(MirrorCandidate(selected, direct))
     if (!settings.autoMirrorFallback) return listOf(MirrorCandidate(selected,

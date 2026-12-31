@@ -1,6 +1,7 @@
 package io.github.soramaru.gitdock.data.remote
 
 import java.io.IOException
+import java.net.ProtocolException
 import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -30,7 +31,7 @@ data class GitHubOwner(val login: String, @SerialName("avatar_url") val avatarUr
 data class GitHubRepository(val name: String, val owner: GitHubOwner, val description: String? = null, @SerialName("private") val isPrivate: Boolean = false)
 
 @Serializable
-data class ReleaseAsset(val name: String, @SerialName("browser_download_url") val downloadUrl: String, val size: Long = -1)
+data class ReleaseAsset(val name: String, @SerialName("browser_download_url") val downloadUrl: String, val size: Long = -1, val id: Long = 0)
 
 @Serializable
 data class GitHubRelease(
@@ -50,7 +51,35 @@ data class RateLimit(val remaining: Int?, val resetAt: Long?)
 typealias ApiResult<T> = GitHubResult<T>
 typealias GitHubRepoDto = GitHubRepository
 
-enum class ApkReleaseProbe { FOUND, ABSENT, RATE_LIMITED, FAILED }
+enum class ApkReleaseProbe { FOUND, PRERELEASE, ABSENT, RATE_LIMITED, FAILED }
+
+internal data class ProbeResult(
+    val status: ApkReleaseProbe, val release: GitHubRelease? = null, val etag: String? = null,
+)
+
+internal class AnonymousDiscoveryBudget(
+    private val read: () -> String = { "" },
+    private val persist: (String) -> Unit = {},
+) {
+    private val attempts by lazy { read().split(',').mapNotNull { it.toLongOrNull() }.toMutableList() }
+
+    @Synchronized
+    fun available(rate: RateLimit?, now: Long = System.currentTimeMillis()): Boolean {
+        if ((rate?.remaining ?: 20) < 20 && (rate?.resetAt ?: Long.MAX_VALUE) > now) return false
+        attempts.removeAll { now - it >= 3_600_000L }
+        return attempts.size < 12
+    }
+
+    @Synchronized
+    fun take(rate: RateLimit?, now: Long = System.currentTimeMillis()): Boolean {
+        if (!available(rate, now)) return false
+        attempts.add(now)
+        persist(attempts.joinToString(","))
+        return true
+    }
+}
+
+private class DiscoveryPaused : ProtocolException()
 
 sealed interface GitHubResult<out T> {
     data class Success<T>(val value: T, val etag: String?, val rateLimit: RateLimit?) : GitHubResult<T>
@@ -83,15 +112,21 @@ internal suspend fun <T> Call.consume(read: (Response) -> T): T {
     }
 }
 
-class GitHubApiClient(
+class GitHubApiClient internal constructor(
     private val http: OkHttpClient,
     private val baseUrl: HttpUrl = "https://api.github.com/".toHttpUrl(),
+    private val budget: AnonymousDiscoveryBudget = AnonymousDiscoveryBudget(),
 ) {
     private val lastRateLimit = MutableStateFlow<RateLimit?>(null)
+    private val anonymousDiscovery = http.newBuilder().addNetworkInterceptor { chain ->
+        if (activeLimit() != null || !budget.take(lastRateLimit.value)) throw DiscoveryPaused()
+        chain.proceed(chain.request())
+    }.build()
     val rateLimit = lastRateLimit.asStateFlow()
     private val rateLock = Any()
     private var session = 0L
-    private val probes = linkedMapOf<String, Pair<Long, ApkReleaseProbe>>()
+    private val probes = linkedMapOf<String, Pair<Long, ProbeResult>>()
+    private val inFlight = mutableMapOf<String, CompletableDeferred<ProbeResult>>()
     private var probeToken = ""
     @Volatile internal var rateLimitedUntilEpochSec = 0L
         private set
@@ -101,6 +136,7 @@ class GitHubApiClient(
     internal fun resetRateLimit(verified: RateLimit? = null) = synchronized(rateLock) {
         session++
         probes.clear()
+        inFlight.clear()
         probeToken = ""
         rateLimitedUntilEpochSec = 0L
         lastRateLimit.value = verified
@@ -137,43 +173,61 @@ class GitHubApiClient(
             .addQueryParameter("per_page", "100").build(), token)
 
     suspend fun hasApkRelease(owner: String, repo: String, token: String): ApkReleaseProbe =
-        hasApkRelease(owner, repo, token, force = false)
+        probeRelease(owner, repo, token, force = false).status
 
-    internal suspend fun hasApkRelease(owner: String, repo: String, token: String, force: Boolean): ApkReleaseProbe {
+    internal suspend fun probeRelease(owner: String, repo: String, token: String, force: Boolean): ProbeResult {
         val key = "$owner/$repo".lowercase()
-        val generation = synchronized(rateLock) {
+        val deferred = CompletableDeferred<ProbeResult>()
+        val shared = synchronized(rateLock) {
             if (probeToken != token) {
                 probes.clear()
+                inFlight.clear()
                 probeToken = token
             }
             probes[key]?.let { (timestamp, result) ->
                 if (!force && System.currentTimeMillis() - timestamp in 0 until 600_000L) return result
             }
-            session
+            inFlight.getOrPut(key) { deferred }
         }
-        fun probe(release: GitHubRelease?): ApkReleaseProbe =
-            if (release != null && !release.draft && release.assets.any { it.name.endsWith(".apk", true) }) {
-                ApkReleaseProbe.FOUND
-            } else ApkReleaseProbe.ABSENT
+        if (shared !== deferred) return shared.await()
+        try {
+            val result = fetchProbe(owner, repo, token, !force && token.isBlank())
+            synchronized(rateLock) {
+                if (inFlight[key] === deferred && result.status != ApkReleaseProbe.FAILED && result.status != ApkReleaseProbe.RATE_LIMITED) {
+                    probes[key] = System.currentTimeMillis() to result
+                    if (probes.size > 64) probes.remove(probes.keys.first())
+                }
+            }
+            deferred.complete(result)
+            return result
+        } finally {
+            synchronized(rateLock) { if (inFlight[key] === deferred) inFlight.remove(key) }
+            deferred.complete(ProbeResult(ApkReleaseProbe.FAILED))
+        }
+    }
 
-        val result = when (val latest = getLatestRelease(owner, repo, token = token)) {
-            is GitHubResult.Success -> probe(latest.value)
-            is GitHubResult.NotFound -> when (val list = getReleases(owner, repo, perPage = 1, token = token)) {
-                is GitHubResult.Success -> probe(list.value.firstOrNull())
-                is GitHubResult.NotFound -> ApkReleaseProbe.ABSENT
-                is GitHubResult.RateLimited -> ApkReleaseProbe.RATE_LIMITED
-                else -> ApkReleaseProbe.FAILED
+    private suspend fun fetchProbe(owner: String, repo: String, token: String, metered: Boolean): ProbeResult {
+        fun probe(release: GitHubRelease?, etag: String? = null): ProbeResult {
+            if (release == null || release.draft || release.assets.none { it.name.endsWith(".apk", true) }) {
+                return ProbeResult(ApkReleaseProbe.ABSENT)
             }
-            is GitHubResult.RateLimited -> ApkReleaseProbe.RATE_LIMITED
-            else -> ApkReleaseProbe.FAILED
+            return ProbeResult(if (release.prerelease) ApkReleaseProbe.PRERELEASE else ApkReleaseProbe.FOUND, release, etag)
         }
-        if (result == ApkReleaseProbe.FOUND || result == ApkReleaseProbe.ABSENT) synchronized(rateLock) {
-            if (generation == session && probeToken == token) {
-                probes[key] = System.currentTimeMillis() to result
-                if (probes.size > 256) probes.remove(probes.keys.first())
+        val latestUrl = path(owner, repo).addPathSegments("releases/latest").build()
+        return when (val latest = request<GitHubRelease>(latestUrl, token, metered = metered)) {
+            is GitHubResult.Success -> probe(latest.value, latest.etag)
+            is GitHubResult.NotFound -> {
+                val listUrl = path(owner, repo).addPathSegment("releases").addQueryParameter("per_page", "1").build()
+                when (val list = request<List<GitHubRelease>>(listUrl, token, metered = metered)) {
+                    is GitHubResult.Success -> probe(list.value.firstOrNull())
+                    is GitHubResult.NotFound -> ProbeResult(ApkReleaseProbe.ABSENT)
+                    is GitHubResult.RateLimited -> ProbeResult(ApkReleaseProbe.RATE_LIMITED)
+                    else -> ProbeResult(ApkReleaseProbe.FAILED)
+                }
             }
+            is GitHubResult.RateLimited -> ProbeResult(ApkReleaseProbe.RATE_LIMITED)
+            else -> ProbeResult(ApkReleaseProbe.FAILED)
         }
-        return result
     }
 
     suspend fun getLatestRelease(owner: String, repo: String, etag: String? = null, token: String = ""): GitHubResult<GitHubRelease> =
@@ -188,7 +242,7 @@ class GitHubApiClient(
     private fun path(owner: String, repo: String) = baseUrl.newBuilder().addPathSegment("repos").addPathSegment(owner).addPathSegment(repo)
 
     private suspend inline fun <reified T> request(
-        url: HttpUrl, token: String, etag: String? = null, verify: Boolean = false,
+        url: HttpUrl, token: String, etag: String? = null, verify: Boolean = false, metered: Boolean = false,
     ): GitHubResult<T> = withContext(Dispatchers.IO) {
         val requestSession = synchronized(rateLock) { session }
         try {
@@ -201,7 +255,9 @@ class GitHubApiClient(
                     if (!etag.isNullOrBlank()) header("If-None-Match", etag)
                 }.build()
             if (!verify) activeLimit()?.let { return@withContext it }
-            http.newCall(request).consume { response ->
+            if (metered && !budget.available(lastRateLimit.value)) return@withContext GitHubResult.RateLimited(null)
+            val client = if (metered) anonymousDiscovery else http
+            client.newCall(request).consume { response ->
                 val remaining = response.header("X-RateLimit-Remaining")?.toIntOrNull()
                 val reset = response.header("X-RateLimit-Reset")?.toLongOrNull()?.times(1000)
                 val rate = if (remaining != null || reset != null) RateLimit(remaining, reset) else null
@@ -224,6 +280,8 @@ class GitHubApiClient(
             }
         } catch (failure: CancellationException) {
             throw failure
+        } catch (_: DiscoveryPaused) {
+            GitHubResult.RateLimited(lastRateLimit.value?.resetAt)
         } catch (_: IOException) {
             GitHubResult.Error("无法连接 GitHub，请检查网络后重试")
         } catch (_: IllegalArgumentException) {

@@ -30,6 +30,12 @@ internal class AppTokens(packageName: String, appName: String) {
 
     fun ownerMatches(owner: String) = owner.normalizedToken() in parts.drop(1).dropLast(1)
 
+    fun supports(signal: ApkGithubSignal): Boolean {
+        val similarity = similarity(signal.coordinates.repo)
+        return similarity == 2 || (similarity == 1 && signal.signalType != ApkSignalType.REPO_LINK &&
+            ownerMatches(signal.coordinates.owner))
+    }
+
     fun similarity(repo: String): Int {
         val token = repo.normalizedToken()
         if (token in names) return 2

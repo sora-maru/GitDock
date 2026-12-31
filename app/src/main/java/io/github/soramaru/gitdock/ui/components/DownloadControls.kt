@@ -67,7 +67,7 @@ fun DownloadAction(item: DownloadTask?, model: GitDockViewModel, onStart: (() ->
                 Hint((status as? DownloadStatus.Failed)?.error ?: "下载已取消")
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(onClick = { if (onStart != null) onStart() else item?.let { model.retryDownload(it.id) } }) { Text("重试") }
-                    if (status is DownloadStatus.Failed && item?.originalUrl != null) {
+                    if (status is DownloadStatus.Failed && item?.originalUrl != null && !item.isPrivate) {
                         TextButton(onClick = { retryFrom = true }) { Text("换源重试") }
                     }
                 }
@@ -82,7 +82,7 @@ fun DownloadAction(item: DownloadTask?, model: GitDockViewModel, onStart: (() ->
             } else Unit
         }
     }
-    if (retryFrom && item != null && status is DownloadStatus.Failed) {
+    if (retryFrom && item != null && !item.isPrivate && status is DownloadStatus.Failed) {
         val preferences by model.preferences.collectAsStateWithLifecycle()
         MirrorPickerBottomSheet(preferences, model::probeMirror,
             { id, prefix -> model.retryDownloadFrom(item.id, id, prefix) }, { retryFrom = false })

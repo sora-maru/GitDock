@@ -21,6 +21,19 @@ import org.junit.Test
 class MirrorFallbackTest {
     private val original = MirrorUrlBuilder.example
 
+    @Test fun privateAssetFailureDoesNotFallBackToAnyMirror() = runBlocking {
+        val candidates = mirrorCandidates(original, UserPreferences(downloadSourceId = "ghfast"), isPrivate = true)
+        val attempts = mutableListOf<String>()
+        val failure = runCatching {
+            withMirrorFallback(candidates) { candidate, _ ->
+                attempts.add(candidate.url)
+                throw IOException("offline")
+            }
+        }
+        assertTrue(failure.isFailure)
+        assertEquals(listOf(original), attempts)
+    }
+
     @Test fun triesSelectedFirstAndDirectLastOnNetworkFailures() = runBlocking {
         val candidates = mirrorCandidates(original, UserPreferences(downloadSourceId = "ghfast"))
         val attempts = mutableListOf<String>()
