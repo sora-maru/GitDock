@@ -12,6 +12,7 @@ import io.github.soramaru.gitdock.data.download.MirrorHealthChecker
 import io.github.soramaru.gitdock.data.local.GitDockDatabase
 import io.github.soramaru.gitdock.data.local.MIGRATION_1_2
 import io.github.soramaru.gitdock.data.local.MIGRATION_2_3
+import io.github.soramaru.gitdock.data.local.MIGRATION_3_4
 import io.github.soramaru.gitdock.data.preferences.UserPreferencesRepository
 import io.github.soramaru.gitdock.data.remote.GitHubApiClient
 import io.github.soramaru.gitdock.data.repository.GitDockRepository
@@ -35,7 +36,7 @@ class AppContainer(application: Application) {
     private val apiNetwork = network.newBuilder().callTimeout(20, TimeUnit.SECONDS).build()
     private val catalogNetwork = network.newBuilder().callTimeout(8, TimeUnit.SECONDS).build()
     private val database = Room.databaseBuilder(application, GitDockDatabase::class.java, "gitdock.db")
-        .addMigrations(MIGRATION_1_2, MIGRATION_2_3).build()
+        .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4).build()
     val preferences = UserPreferencesRepository(application)
     val catalogs = KnownAppsCatalogStore(application, catalogNetwork)
     val backup = BackupManager(database, preferences, application.contentResolver)

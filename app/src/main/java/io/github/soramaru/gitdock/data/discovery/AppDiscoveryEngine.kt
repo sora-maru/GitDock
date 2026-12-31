@@ -2,9 +2,6 @@ package io.github.soramaru.gitdock.data.discovery
 
 import io.github.soramaru.gitdock.domain.RepoCoordinates
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 
@@ -59,9 +56,8 @@ class AppDiscoveryEngine(
         return entry?.let { DiscoveryMatch(app, RepoCoordinates(it.owner, it.repo), it.displayName) }
     }
 
-    suspend fun discoverOnline(apps: List<InstalledAppInfo>): List<DiscoveryMatch> = coroutineScope {
-        apps.map { app ->
-            async { online.resolve(app.packageName)?.let { DiscoveryMatch(app, it, app.appName) } }
-        }.awaitAll().filterNotNull()
-    }
+    suspend fun discoverOnline(app: InstalledAppInfo, retryMiss: Boolean = false): DiscoveryMatch? =
+        online.resolve(app.packageName, retryMiss)?.let { DiscoveryMatch(app, it, app.appName) }
+
+    suspend fun matchLocal(app: InstalledAppInfo) = localMatch(app, catalogs.entries())
 }

@@ -53,6 +53,7 @@ data class BackupRepo(
     val source: RepoSource = RepoSource.MANUAL,
     val includePrerelease: Boolean = false,
     val autoLink: Boolean = true,
+    val customDisplayName: Boolean = false,
 )
 
 @Serializable
@@ -71,6 +72,8 @@ data class BackupPreferences(
     val backgroundCheckIntervalHours: Int = 0,
     val backgroundCheckWifiOnly: Boolean = true,
     val installMode: InstallMode = InstallMode.SYSTEM,
+    val enableApkDeepScan: Boolean = true,
+    val enableUserRepoMatch: Boolean = true,
 ) {
     internal fun toSettings(): UserPreferences = UserPreferences(
         downloadSourceId = downloadSourceId, customMirrorPrefix = customMirrorPrefix, autoMirrorFallback = autoMirrorFallback,
@@ -78,6 +81,7 @@ data class BackupPreferences(
         autoCheckOnLaunch = autoCheckOnLaunch, enableOnlineCatalogMatch = enableOnlineCatalogMatch,
         backgroundCheckIntervalHours = backgroundCheckIntervalHours, backgroundCheckWifiOnly = backgroundCheckWifiOnly,
         installMode = installMode,
+        enableApkDeepScan = enableApkDeepScan, enableUserRepoMatch = enableUserRepoMatch,
     )
 
     companion object {
@@ -85,6 +89,7 @@ data class BackupPreferences(
             settings.downloadSourceId, settings.customMirrorPrefix, settings.autoMirrorFallback, settings.themeMode,
             settings.dynamicColor, settings.autoScanOnLaunch, settings.autoCheckOnLaunch, settings.enableOnlineCatalogMatch,
             settings.backgroundCheckIntervalHours, settings.backgroundCheckWifiOnly, settings.installMode,
+            settings.enableApkDeepScan, settings.enableUserRepoMatch,
         )
     }
 }
@@ -171,7 +176,7 @@ class BackupManager(
         val backup = database.withTransaction {
             GitDockBackup(exportedAt = System.currentTimeMillis(), repos = tracked.getAll().map {
                 BackupRepo(it.owner, it.repo, it.displayName, it.packageName, it.discoveredPackageName,
-                    it.source, it.includePrerelease, it.autoLink)
+                    it.source, it.includePrerelease, it.autoLink, it.customDisplayName)
             }, ignored = ignored.getAll().map {
                 BackupIgnored(it.packageName, it.repoKey, it.appName, it.ignoredAt)
             }, preferences = preferences)
@@ -204,7 +209,8 @@ class BackupManager(
             if (current == null) {
                 tracked.save(TrackedRepoEntity(key, repo.owner, repo.repo, repo.displayName,
                     avatarUrl = "https://github.com/${repo.owner}.png", packageName = repo.packageName, source = repo.source,
-                    includePrerelease = repo.includePrerelease, autoLink = repo.autoLink, discoveredPackageName = repo.discoveredPackageName))
+                    includePrerelease = repo.includePrerelease, autoLink = repo.autoLink, discoveredPackageName = repo.discoveredPackageName,
+                    customDisplayName = repo.customDisplayName))
                 added++
             } else {
                 val native = parsed.isNative
@@ -213,6 +219,7 @@ class BackupManager(
                 val prereleaseChanged = native && repo.includePrerelease != current.includePrerelease
                 val merged = current.copy(
                     displayName = repo.displayName, packageName = name,
+                    customDisplayName = repo.customDisplayName,
                     installedVersionName = current.installedVersionName.takeUnless { packageChanged },
                     installedVersionCode = current.installedVersionCode.takeUnless { packageChanged },
                     discoveredPackageName = if (native) repo.discoveredPackageName else current.discoveredPackageName,
@@ -234,6 +241,7 @@ class BackupManager(
         }
         val ignoredItems = parsed.backup.ignored.distinctBy { it.packageName }
         ignoredItems.forEach { ignored.save(IgnoredDiscoveryEntity(it.packageName, it.repoKey, it.appName, it.ignoredAt)) }
+        database.discoveryCandidates().prune()
         ImportSummary(added, updated, parsed.skippedNonGitHub, ignoredItems.size, false)
     }
 }

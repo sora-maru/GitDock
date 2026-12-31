@@ -38,6 +38,8 @@ data class UserPreferences(
     val backgroundCheckWifiOnly: Boolean = true,
     val installMode: InstallMode = InstallMode.SYSTEM,
     val lastNotifiedUpdatesSignature: String = "",
+    val enableApkDeepScan: Boolean = true,
+    val enableUserRepoMatch: Boolean = true,
 )
 
 class UserPreferencesRepository internal constructor(
@@ -54,6 +56,8 @@ class UserPreferencesRepository internal constructor(
     private val autoScan = booleanPreferencesKey("auto_scan")
     private val autoCheck = booleanPreferencesKey("auto_check")
     private val online = booleanPreferencesKey("online_catalog")
+    private val apkDeepScan = booleanPreferencesKey("apk_deep_scan")
+    private val userRepoMatch = booleanPreferencesKey("user_repo_match")
     private val scanAt = longPreferencesKey("last_scan_at")
     private val mirrorFallback = booleanPreferencesKey("auto_mirror_fallback")
     private val interval = intPreferencesKey("background_check_interval_hours")
@@ -73,6 +77,8 @@ class UserPreferencesRepository internal constructor(
             autoScanOnLaunch = values[autoScan] ?: true,
             autoCheckOnLaunch = values[autoCheck] ?: true,
             enableOnlineCatalogMatch = values[online] ?: true,
+            enableApkDeepScan = values[apkDeepScan] ?: true,
+            enableUserRepoMatch = values[userRepoMatch] ?: true,
             lastScanAt = values[scanAt] ?: 0L,
             autoMirrorFallback = values[mirrorFallback] ?: true,
             backgroundCheckIntervalHours = values[interval] ?: 0,
@@ -113,6 +119,8 @@ class UserPreferencesRepository internal constructor(
     suspend fun setAutoScan(value: Boolean) = write(autoScan, value)
     suspend fun setAutoCheck(value: Boolean) = write(autoCheck, value)
     suspend fun setOnlineCatalog(value: Boolean) = write(online, value)
+    suspend fun setApkDeepScan(value: Boolean) = write(apkDeepScan, value)
+    suspend fun setUserRepoMatch(value: Boolean) = write(userRepoMatch, value)
     suspend fun setLastScanAt(value: Long) = write(scanAt, value)
     suspend fun setBackgroundCheckIntervalHours(value: Int) {
         require(value in setOf(0, 12, 24))
@@ -131,6 +139,8 @@ class UserPreferencesRepository internal constructor(
         values[autoScan] = settings.autoScanOnLaunch
         values[autoCheck] = settings.autoCheckOnLaunch
         values[online] = settings.enableOnlineCatalogMatch
+        values[apkDeepScan] = settings.enableApkDeepScan
+        values[userRepoMatch] = settings.enableUserRepoMatch
         values[interval] = settings.backgroundCheckIntervalHours
         values[wifiOnly] = settings.backgroundCheckWifiOnly
         values[installer] = settings.installMode.name

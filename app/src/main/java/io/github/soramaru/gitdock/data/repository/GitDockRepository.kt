@@ -3,18 +3,23 @@ package io.github.soramaru.gitdock.data.repository
 import androidx.room.withTransaction
 import io.github.soramaru.gitdock.BuildConfig
 import io.github.soramaru.gitdock.data.discovery.AppDiscoveryEngine
+import io.github.soramaru.gitdock.data.discovery.DeepDiscoveryResolver
+import io.github.soramaru.gitdock.data.discovery.DeepResult
 import io.github.soramaru.gitdock.data.discovery.DiscoveryMatch
 import io.github.soramaru.gitdock.data.discovery.InstalledAppInfo
 import io.github.soramaru.gitdock.data.discovery.OnlineMatchJob
 import io.github.soramaru.gitdock.data.local.CheckStatus
+import io.github.soramaru.gitdock.data.local.DiscoveryCandidateEntity
 import io.github.soramaru.gitdock.data.local.GitDockDatabase
 import io.github.soramaru.gitdock.data.local.IgnoredDiscoveryEntity
 import io.github.soramaru.gitdock.data.local.ReleaseCacheEntity
 import io.github.soramaru.gitdock.data.local.RepoSource
 import io.github.soramaru.gitdock.data.local.TrackedRepoEntity
+import io.github.soramaru.gitdock.data.preferences.UserPreferences
 import io.github.soramaru.gitdock.data.preferences.UserPreferencesRepository
 import io.github.soramaru.gitdock.data.remote.GitHubApiClient
 import io.github.soramaru.gitdock.data.remote.GitHubRelease
+import io.github.soramaru.gitdock.data.remote.GitHubRepository
 import io.github.soramaru.gitdock.data.remote.GitHubResult
 import io.github.soramaru.gitdock.data.remote.RateLimit
 import io.github.soramaru.gitdock.data.remote.ReleaseAsset
@@ -35,6 +40,7 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
@@ -110,18 +116,44 @@ internal fun TrackedRepoEntity.withInstalledVersion(app: InstalledAppInfo?): Tra
     return updated.copy(checkStatus = resolved, lastError = null)
 }
 
+internal fun requireFreeTarget(occupied: Boolean) {
+    if (occupied) error("该 GitHub 仓库已在追踪列表中")
+}
+
+internal fun TrackedRepoEntity.edited(
+    coords: RepoCoordinates, name: String, prerelease: Boolean, remote: GitHubRepository? = null,
+): TrackedRepoEntity {
+    val trimmedName = name.trim()
+    val display = trimmedName.ifEmpty { coords.repo }
+    if (coords.key == repoKey) return copy(
+        displayName = display, customDisplayName = trimmedName.isNotEmpty(), includePrerelease = prerelease,
+        releaseEtag = releaseEtag.takeIf { prerelease == includePrerelease },
+    )
+    requireNotNull(remote)
+    return TrackedRepoEntity(
+        repoKey = coords.key, owner = coords.owner, repo = coords.repo, displayName = display,
+        customDisplayName = trimmedName.isNotEmpty(), includePrerelease = prerelease,
+        description = remote.description.orEmpty(), avatarUrl = remote.owner.avatarUrl,
+        packageName = packageName, installedVersionName = installedVersionName, installedVersionCode = installedVersionCode,
+        discoveredPackageName = discoveredPackageName, source = source, autoLink = autoLink, addedAt = addedAt,
+    )
+}
+
 class GitDockRepository(
     private val database: GitDockDatabase,
     private val api: GitHubApiClient,
     private val discovery: AppDiscoveryEngine,
     private val preferences: UserPreferencesRepository,
-    scope: CoroutineScope,
+    private val scope: CoroutineScope,
 ) {
     private val onlineJob = OnlineMatchJob(scope)
     val messages = MutableSharedFlow<String>(extraBufferCapacity = 1)
     private val tracked = database.trackedRepos()
     private val ignored = database.ignoredDiscoveries()
     private val cache = database.releaseCache()
+    private val pending = database.discoveryCandidates()
+    private val deep = DeepDiscoveryResolver(api, database.apkScanCache())
+    val discoveryCandidates = pending.observeAll()
     private val permits = Semaphore(4)
     private val scanLock = Mutex()
     private val bulkLock = Mutex()
@@ -162,13 +194,31 @@ class GitDockRepository(
             discovery.lookupInstalled(BuildConfig.APPLICATION_ID)?.let { versions[it.packageName] = it }
             val added = saveMatches(result.matches, versions)
             preferences.setLastScanAt(System.currentTimeMillis())
-            if (result.unmatched.isNotEmpty() && preferences.values.first().enableOnlineCatalogMatch) {
+            val settings = preferences.values.first()
+            val bound = tracked.getAll().mapNotNullTo(mutableSetOf()) { it.packageName }
+            val unmatched = result.unmatched.filterNot { it.packageName in bound }
+            val waiting = pending.packages()
+            val installed = result.installed.mapTo(mutableSetOf()) { it.packageName }
+            val unchanged = mutableSetOf<String>()
+            for (name in waiting) {
+                if (name !in installed) pending.deletePackage(name)
+                else if (database.apkScanCache().get(name)?.apkLastModified == versions[name]?.lastUpdateTime) unchanged.add(name)
+            }
+            if (unmatched.isNotEmpty() && settings.discoveryEnabled()) {
                 onlineJob.start {
                     try {
-                        val matches = discovery.discoverOnline(result.unmatched)
-                        if (matches.isEmpty()) return@start
-                        val keys = saveMatches(matches)
-                        if (checkOnlineResults && keys.isNotEmpty()) checkBatch(keys)
+                        val matches = if (settings.enableOnlineCatalogMatch) coroutineScope {
+                            unmatched.map { app -> async { discovery.discoverOnline(app) } }.awaitAll().filterNotNull()
+                        } else emptyList()
+                        val onlineKeys = if (matches.isEmpty()) emptyList() else saveMatches(matches)
+                        if (checkOnlineResults) checkBatch(onlineKeys)
+                        val known = matches.mapTo(mutableSetOf()) { it.app.packageName }
+                        val remaining = unmatched.filterNot { it.packageName in known || it.packageName in unchanged }
+                        val results = deep.resolve(remaining, settings)
+                        val keys = saveDeepResults(results)
+                        if (checkOnlineResults) checkBatch(keys)
+                        if (keys.isNotEmpty()) messages.emit("深度扫描已自动加入 ${keys.size} 个仓库")
+                        if (results.any { it.incomplete }) api.activeLimit()?.let { messages.emit(errorMessage(it)) }
                     } catch (failure: CancellationException) {
                         throw failure
                     } catch (_: Exception) {
@@ -191,8 +241,72 @@ class GitDockRepository(
         }
     }
 
+    private fun UserPreferences.discoveryEnabled() = enableOnlineCatalogMatch || enableApkDeepScan ||
+        (enableUserRepoMatch && githubToken.isNotBlank())
+
     suspend fun syncOnlineCatalogPreference() {
-        onlineJob.setEnabled(preferences.values.first().enableOnlineCatalogMatch)
+        onlineJob.cancel()
+        onlineJob.setEnabled(preferences.values.first().discoveryEnabled())
+    }
+
+    private suspend fun saveDeepResults(results: List<DeepResult>, manual: Boolean = false): List<String> {
+        if (results.isEmpty()) return emptyList()
+        val occurrences = results.flatMap { it.candidates }.groupingBy { it.repoKey }.eachCount()
+        return database.withTransaction {
+            val excluded = ignored.getAll().mapTo(mutableSetOf()) { it.packageName }
+            val bound = tracked.getAll().mapNotNullTo(mutableSetOf()) { it.packageName }
+            val matches = mutableListOf<DiscoveryMatch>()
+            for (result in results) {
+                val app = result.app
+                val name = app.packageName
+                if (name in bound || (!manual && name in excluded)) continue
+                if (result.incomplete && result.candidates.isEmpty()) continue
+                if (manual && result.candidates.isNotEmpty()) ignored.delete(name)
+                pending.deletePackage(name)
+                val candidate = result.candidates.singleOrNull()
+                if (candidate != null && result.automatic && occurrences[candidate.repoKey] == 1) {
+                    matches.add(DiscoveryMatch(app, RepoCoordinates(candidate.owner, candidate.repo), app.appName))
+                } else if (result.candidates.isNotEmpty()) pending.save(result.candidates)
+            }
+            saveMatches(matches)
+        }
+    }
+
+    suspend fun deepScan(app: InstalledAppInfo): String {
+        val settings = preferences.values.first()
+        val direct = discovery.matchLocal(app) ?: if (settings.enableOnlineCatalogMatch) {
+            discovery.discoverOnline(app, retryMiss = true)
+        } else null
+        val result = if (direct == null) deep.resolve(listOf(app), settings, force = true).single() else null
+        val keys = if (direct != null) database.withTransaction {
+            ignored.delete(app.packageName)
+            saveMatches(listOf(direct))
+        } else saveDeepResults(listOf(requireNotNull(result)), manual = true)
+        if (keys.isNotEmpty()) scope.launch { checkBatch(keys) }
+        if (tracked.getAll().any { it.packageName == app.packageName }) return "已自动加入"
+        val count = pending.count(app.packageName)
+        if (count > 0) return "发现 $count 个候选"
+        if (result?.incomplete == true) return api.activeLimit()?.let(::errorMessage) ?: "深度扫描未完成，请检查 APK 读取权限或网络后重试"
+        if (direct != null || !result?.candidates.isNullOrEmpty()) return "对应仓库已在追踪列表中，请在详情页关联应用"
+        return "未在 APK 或在线索引中找到对应 GitHub 仓库"
+    }
+
+    suspend fun confirmCandidate(item: DiscoveryCandidateEntity) {
+        val app = discovery.lookupInstalled(item.packageName) ?: error("应用已卸载，请重新扫描")
+        database.withTransaction {
+            checkNotNull(pending.get(item.packageName, item.repoKey)) { "候选已失效，请重新扫描" }
+            val match = DiscoveryMatch(app, RepoCoordinates(item.owner, item.repo), item.appName)
+            if (saveMatches(listOf(match)).isEmpty()) error("该应用或仓库已被追踪，请刷新后重试")
+        }
+        check(item.repoKey)
+    }
+
+    suspend fun ignoreCandidate(item: DiscoveryCandidateEntity) = database.withTransaction {
+        if (pending.get(item.packageName, item.repoKey) == null) return@withTransaction
+        pending.delete(item.packageName, item.repoKey)
+        if (pending.count(item.packageName) == 0) {
+            ignored.save(IgnoredDiscoveryEntity(item.packageName, item.repoKey, item.appName))
+        }
     }
 
     private suspend fun saveMatches(
@@ -200,8 +314,9 @@ class GitDockRepository(
         installed: Map<String, InstalledAppInfo>? = null,
     ): List<String> = database.withTransaction {
         val excluded = ignored.getAll().mapTo(mutableSetOf()) { it.packageName }
-        val candidates = matches.filterNot { it.app.packageName in excluded }.groupBy { it.coordinates.key }
         val existing = tracked.getAll().associateBy { it.repoKey }
+        existing.values.mapNotNullTo(excluded) { it.packageName }
+        val candidates = matches.filterNot { it.app.packageName in excluded }.groupBy { it.coordinates.key }
         existing.values.forEach { repo ->
             if (repo.packageName != null && installed != null) {
                 updateInstalled(repo, installed[repo.packageName])
@@ -209,7 +324,7 @@ class GitDockRepository(
                 candidates[repo.repoKey]?.singleOrNull()?.let { updateInstalled(repo, it.app) }
             }
         }
-        candidates.filterKeys { it !in existing }.values.mapNotNull { choices ->
+        val added = candidates.filterKeys { it !in existing }.values.mapNotNull { choices ->
             val match = choices.singleOrNull() ?: return@mapNotNull null
             val entity = TrackedRepoEntity(
                 repoKey = match.coordinates.key,
@@ -225,6 +340,8 @@ class GitDockRepository(
             )
             entity.repoKey.takeIf { tracked.insert(entity) != -1L }
         }
+        pending.prune()
+        added
     }
 
     suspend fun refreshInstalledVersions() = scanLock.withLock {
@@ -271,7 +388,6 @@ class GitDockRepository(
         if (tracked.get(parsed.key) != null) error("此仓库已在追踪列表中")
         val settings = preferences.values.first()
         val remote = permits.withPermit { requireSuccess(api.getRepository(parsed.owner, parsed.repo, settings.githubToken)) }
-        if (remote.isPrivate) error("GitDock 仅支持公开仓库")
         val coordinates = RepoCoordinates(remote.owner.login, remote.name)
         val installed = app ?: discovery.findInstalled(coordinates, settings.enableOnlineCatalogMatch)
         val item = TrackedRepoEntity(
@@ -284,9 +400,42 @@ class GitDockRepository(
         database.withTransaction {
             if (tracked.insert(item) == -1L) error("此仓库已在追踪列表中")
             installed?.let { ignored.delete(it.packageName) }
+            pending.prune()
         }
         check(coordinates.key)
         return coordinates.key
+    }
+
+    suspend fun editRepository(
+        currentRepoKey: String, newDisplayName: String, newRepoInput: String, includePrerelease: Boolean,
+    ): Result<String> = try {
+        val coords = GitHubUrlParser.parse(newRepoInput) ?: error("请输入有效的 GitHub 仓库链接或 owner/repo")
+        val changed = coords.key != currentRepoKey
+        val remote = if (changed) {
+            requireFreeTarget(tracked.get(coords.key) != null)
+            val token = preferences.values.first().githubToken
+            permits.withPermit { requireSuccess(api.getRepository(coords.owner, coords.repo, token)) }
+        } else null
+        val recheck = database.withTransaction {
+            val current = tracked.get(currentRepoKey) ?: error("原仓库已不在追踪列表中")
+            val updated = current.edited(coords, newDisplayName, includePrerelease, remote)
+            if (changed) {
+                requireFreeTarget(tracked.insert(updated) == -1L)
+                cache.delete(currentRepoKey)
+                tracked.delete(currentRepoKey)
+                pending.deleteRepo(currentRepoKey)
+                pending.prune()
+            } else tracked.save(updated)
+            changed || current.includePrerelease != includePrerelease
+        }
+        if (recheck) scope.launch {
+            permits.withPermit { checks.computeIfAbsent(coords.key) { Mutex() }.withLock { checkOne(coords.key) } }
+        }
+        Result.success(coords.key)
+    } catch (failure: CancellationException) {
+        throw failure
+    } catch (failure: Exception) {
+        Result.failure(failure)
     }
 
     suspend fun associate(key: String, app: InstalledAppInfo?) = database.withTransaction {
@@ -296,6 +445,7 @@ class GitDockRepository(
             installedVersionCode = app?.versionCode, autoLink = false,
         )
         tracked.save(updated.copy(checkStatus = reclassify(updated)))
+        pending.prune()
     }
 
     suspend fun remove(key: String, ignoreDiscovery: Boolean): RemovedRepo? = database.withTransaction {
@@ -309,6 +459,7 @@ class GitDockRepository(
 
     suspend fun undo(item: RemovedRepo) = database.withTransaction {
         tracked.insert(item.repo)
+        pending.prune()
         item.ignoredPackage?.let { ignored.delete(it) }
         Unit
     }
@@ -402,6 +553,7 @@ class GitDockRepository(
             RateLimit(rate.remaining, rate.reset * 1000L)
         }
         preferences.setToken(token)
+        syncOnlineCatalogPreference()
         api.resetRateLimit(verified)
     }
 

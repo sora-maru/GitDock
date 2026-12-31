@@ -47,6 +47,11 @@ data class GitHubRelease(
 
 data class RateLimit(val remaining: Int?, val resetAt: Long?)
 
+typealias ApiResult<T> = GitHubResult<T>
+typealias GitHubRepoDto = GitHubRepository
+
+enum class ApkReleaseProbe { FOUND, ABSENT, RATE_LIMITED, FAILED }
+
 sealed interface GitHubResult<out T> {
     data class Success<T>(val value: T, val etag: String?, val rateLimit: RateLimit?) : GitHubResult<T>
     data class NotModified(val rateLimit: RateLimit?) : GitHubResult<Nothing>
@@ -86,6 +91,8 @@ class GitHubApiClient(
     val rateLimit = lastRateLimit.asStateFlow()
     private val rateLock = Any()
     private var session = 0L
+    private val probes = linkedMapOf<String, Pair<Long, ApkReleaseProbe>>()
+    private var probeToken = ""
     @Volatile internal var rateLimitedUntilEpochSec = 0L
         private set
     @Volatile internal var limitEvent = 0L
@@ -93,6 +100,8 @@ class GitHubApiClient(
 
     internal fun resetRateLimit(verified: RateLimit? = null) = synchronized(rateLock) {
         session++
+        probes.clear()
+        probeToken = ""
         rateLimitedUntilEpochSec = 0L
         lastRateLimit.value = verified
     }
@@ -121,6 +130,51 @@ class GitHubApiClient(
 
     suspend fun getRepository(owner: String, repo: String, token: String = ""): GitHubResult<GitHubRepository> =
         request(path(owner, repo).build(), token)
+
+    suspend fun getUserRepositories(token: String): ApiResult<List<GitHubRepoDto>> =
+        request(baseUrl.newBuilder().addPathSegments("user/repos")
+            .addQueryParameter("affiliation", "owner,collaborator").addQueryParameter("sort", "updated")
+            .addQueryParameter("per_page", "100").build(), token)
+
+    suspend fun hasApkRelease(owner: String, repo: String, token: String): ApkReleaseProbe =
+        hasApkRelease(owner, repo, token, force = false)
+
+    internal suspend fun hasApkRelease(owner: String, repo: String, token: String, force: Boolean): ApkReleaseProbe {
+        val key = "$owner/$repo".lowercase()
+        val generation = synchronized(rateLock) {
+            if (probeToken != token) {
+                probes.clear()
+                probeToken = token
+            }
+            probes[key]?.let { (timestamp, result) ->
+                if (!force && System.currentTimeMillis() - timestamp in 0 until 600_000L) return result
+            }
+            session
+        }
+        fun probe(release: GitHubRelease?): ApkReleaseProbe =
+            if (release != null && !release.draft && release.assets.any { it.name.endsWith(".apk", true) }) {
+                ApkReleaseProbe.FOUND
+            } else ApkReleaseProbe.ABSENT
+
+        val result = when (val latest = getLatestRelease(owner, repo, token = token)) {
+            is GitHubResult.Success -> probe(latest.value)
+            is GitHubResult.NotFound -> when (val list = getReleases(owner, repo, perPage = 1, token = token)) {
+                is GitHubResult.Success -> probe(list.value.firstOrNull())
+                is GitHubResult.NotFound -> ApkReleaseProbe.ABSENT
+                is GitHubResult.RateLimited -> ApkReleaseProbe.RATE_LIMITED
+                else -> ApkReleaseProbe.FAILED
+            }
+            is GitHubResult.RateLimited -> ApkReleaseProbe.RATE_LIMITED
+            else -> ApkReleaseProbe.FAILED
+        }
+        if (result == ApkReleaseProbe.FOUND || result == ApkReleaseProbe.ABSENT) synchronized(rateLock) {
+            if (generation == session && probeToken == token) {
+                probes[key] = System.currentTimeMillis() to result
+                if (probes.size > 256) probes.remove(probes.keys.first())
+            }
+        }
+        return result
+    }
 
     suspend fun getLatestRelease(owner: String, repo: String, etag: String? = null, token: String = ""): GitHubResult<GitHubRelease> =
         request(path(owner, repo).addPathSegments("releases/latest").build(), token, etag)

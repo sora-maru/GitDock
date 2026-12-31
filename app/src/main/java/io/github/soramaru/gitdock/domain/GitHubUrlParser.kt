@@ -3,6 +3,7 @@ package io.github.soramaru.gitdock.domain
 import java.net.URI
 import java.util.Locale
 
+@kotlinx.serialization.Serializable
 data class RepoCoordinates(val owner: String, val repo: String) {
     val key: String get() = "$owner/$repo".lowercase(Locale.ROOT)
     val url: String get() = "https://github.com/$owner/$repo"

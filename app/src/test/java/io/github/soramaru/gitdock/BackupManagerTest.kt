@@ -40,11 +40,12 @@ class BackupManagerTest {
         val settings = UserPreferences(themeMode = ThemeMode.DARK, dynamicColor = false, githubToken = "sample-private-token",
             downloadSourceId = "custom", customMirrorPrefix = "https://example.org/{url}", autoMirrorFallback = false,
             autoScanOnLaunch = false, autoCheckOnLaunch = false, enableOnlineCatalogMatch = false, lastScanAt = 321,
+            enableApkDeepScan = false, enableUserRepoMatch = false,
             backgroundCheckIntervalHours = 12, backgroundCheckWifiOnly = false, installMode = InstallMode.SHIZUKU,
             lastNotifiedUpdatesSignature = "example/project=v1")
         val backup = GitDockBackup(exportedAt = 123, repos = listOf(
             BackupRepo("example", "project", "应用", "app.example", "app.original", RepoSource.AUTO_SCAN,
-                includePrerelease = true, autoLink = false),
+                includePrerelease = true, autoLink = false, customDisplayName = true),
         ), ignored = listOf(BackupIgnored("app.ignored", "example/ignored", "已忽略", 456)),
             preferences = BackupPreferences.from(settings))
         val json = encodeBackup(backup)
@@ -52,6 +53,8 @@ class BackupManagerTest {
         assertFalse(json.contains(settings.githubToken))
         assertFalse(json.contains("githubToken", ignoreCase = true))
         assertFalse(json.contains("lastScanAt"))
+        assertTrue(json.contains("enableApkDeepScan"))
+        assertTrue(json.contains("enableUserRepoMatch"))
         val decoded = parseImportJson(json)
         assertEquals(backup, decoded.backup)
         assertEquals(0, decoded.skippedNonGitHub)
@@ -65,6 +68,8 @@ class BackupManagerTest {
         val settings = requireNotNull(parseImportJson(raw).backup.preferences).toSettings()
         assertEquals(0, settings.backgroundCheckIntervalHours)
         assertTrue(settings.backgroundCheckWifiOnly)
+        assertTrue(settings.enableApkDeepScan)
+        assertTrue(settings.enableUserRepoMatch)
         assertEquals(InstallMode.SYSTEM, settings.installMode)
         assertFalse(settings.dynamicColor)
         assertThrows(IllegalStateException::class.java) {

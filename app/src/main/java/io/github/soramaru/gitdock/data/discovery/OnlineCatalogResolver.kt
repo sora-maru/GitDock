@@ -90,9 +90,9 @@ class OnlineCatalogResolver(
 
     suspend fun cached(packageName: String): RepoCoordinates? = cachedEntry(packageName)?.coordinates()
 
-    suspend fun resolve(packageName: String): RepoCoordinates? = permits.withPermit {
+    suspend fun resolve(packageName: String, retryMiss: Boolean = false): RepoCoordinates? = permits.withPermit {
         if (!androidPackagePattern.matches(packageName)) return@withPermit null
-        cachedEntry(packageName)?.let { return@withPermit it.coordinates() }
+        cachedEntry(packageName)?.let { if (!retryMiss || it.owner != null) return@withPermit it.coordinates() }
 
         val allowed = launchLock.withLock {
             val time = monotonicMillis()

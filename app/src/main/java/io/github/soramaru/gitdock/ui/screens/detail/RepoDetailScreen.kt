@@ -9,6 +9,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -31,7 +32,7 @@ import kotlinx.coroutines.CancellationException
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun RepoDetailScreen(key: String, model: GitDockViewModel, onBack: () -> Unit, modifier: Modifier = Modifier) {
+fun RepoDetailScreen(key: String, model: GitDockViewModel, onBack: () -> Unit, modifier: Modifier = Modifier, onReplaced: (String) -> Unit) {
     val repo by remember(key, model) { model.repo(key) }.collectAsStateWithLifecycle(initialValue = null)
     val history by remember(key, model) { model.history(key) }.collectAsStateWithLifecycle(initialValue = emptyList())
     var selectedId by rememberSaveable(key) { mutableStateOf<Long?>(null) }
@@ -42,7 +43,8 @@ fun RepoDetailScreen(key: String, model: GitDockViewModel, onBack: () -> Unit, m
     var historyError by remember { mutableStateOf<String?>(null) }
     var historyRequest by remember { mutableIntStateOf(0) }
     val uri = LocalUriHandler.current
-    val item = repo
+    var editing by remember(key) { mutableStateOf<TrackedRepoEntity?>(null) }
+    val item = repo ?: editing
     val knownRepo = item != null
     LaunchedEffect(key, knownRepo, historyRequest) {
         if (!knownRepo) return@LaunchedEffect
@@ -61,6 +63,7 @@ fun RepoDetailScreen(key: String, model: GitDockViewModel, onBack: () -> Unit, m
     Scaffold(modifier, contentWindowInsets = WindowInsets(0, 0, 0, 0), topBar = {
         TopAppBar(title = { Text("仓库详情") }, navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回") } }, actions = {
             if (item != null) {
+                IconButton(onClick = { editing = item }) { Icon(Icons.Default.Edit, "编辑仓库") }
                 IconButton(onClick = {
                     runCatching { uri.openUri("https://github.com/${item.owner}/${item.repo}") }.onFailure { model.notice("无法打开 GitHub 链接") }
                 }) { Icon(Icons.AutoMirrored.Filled.OpenInNew, "在 GitHub 打开") }
@@ -120,6 +123,12 @@ fun RepoDetailScreen(key: String, model: GitDockViewModel, onBack: () -> Unit, m
                     }
                 }
             }
+        }
+    }
+    editing?.let { original ->
+        EditRepoDialog(original, model, { editing = null }) { updated ->
+            if (updated != key) onReplaced(updated)
+            editing = null
         }
     }
     if (item != null && picker) InstalledAppPicker(model, item.packageName, "解除关联", { model.associate(key, it) }, { picker = false })

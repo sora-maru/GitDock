@@ -14,6 +14,7 @@ import io.github.soramaru.gitdock.data.download.DownloadStatus
 import io.github.soramaru.gitdock.data.download.MirrorProbeResult
 import io.github.soramaru.gitdock.data.download.selectBatchUpdates
 import io.github.soramaru.gitdock.data.local.TrackedRepoEntity
+import io.github.soramaru.gitdock.data.local.DiscoveryCandidateEntity
 import io.github.soramaru.gitdock.data.preferences.UserPreferences
 import io.github.soramaru.gitdock.data.preferences.UserPreferencesRepository
 import io.github.soramaru.gitdock.data.remote.ReleaseAsset
@@ -48,6 +49,7 @@ class GitDockViewModel(container: AppContainer) : ViewModel() {
     val updatingCatalog = updatingCatalogState.asStateFlow()
     val preferences = settings.values.stateIn(viewModelScope, SharingStarted.Eagerly, UserPreferences())
     val repos = repository.repos.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+    val discoveryCandidates = repository.discoveryCandidates.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
     val scanning = repository.scanning
     val refreshing = repository.refreshing
     val ignored = repository.ignoredItems
@@ -130,18 +132,41 @@ class GitDockViewModel(container: AppContainer) : ViewModel() {
 
     suspend fun trackSelf() = repository.trackSelf()
     fun setOnlineCatalog(enabled: Boolean) = perform { repository.setOnlineCatalog(enabled) }
+    fun setApkDeepScan(enabled: Boolean) = perform {
+        settings.setApkDeepScan(enabled)
+        repository.syncOnlineCatalogPreference()
+    }
+    fun setUserRepoMatch(enabled: Boolean) = perform {
+        settings.setUserRepoMatch(enabled)
+        repository.syncOnlineCatalogPreference()
+    }
 
     fun settingsAction(action: suspend UserPreferencesRepository.() -> Unit) = perform { settings.action() }
     fun refresh() = perform { repository.checkAll() }
     fun check(key: String) = perform { repository.check(key) }
     fun scan() = perform {
         val count = repository.scan()
-        notice(if (count == 0) "本机扫描完成，没有发现新的仓库" else "本机扫描已添加 $count 个仓库")
+        notice("本地映射新增 $count 个仓库，其他已开启的匹配将在后台完成")
         if (count > 0) repository.checkAll(refreshLocal = false)
     }
     fun repo(key: String) = repository.observe(key)
     fun history(key: String) = repository.releases(key)
     suspend fun installed() = repository.installedApps()
+    suspend fun deepScan(app: InstalledAppInfo) = repository.deepScan(app)
+    fun confirmCandidate(item: DiscoveryCandidateEntity) = perform {
+        try {
+            repository.confirmCandidate(item)
+            notice("已追踪 ${item.owner}/${item.repo}")
+        } catch (failure: CancellationException) {
+            throw failure
+        } catch (failure: IllegalStateException) {
+            notice(failure.message ?: "确认失败，请重新扫描")
+        }
+    }
+    fun ignoreCandidate(item: DiscoveryCandidateEntity) = perform { repository.ignoreCandidate(item) }
+    suspend fun editRepository(
+        currentRepoKey: String, newDisplayName: String, newRepoInput: String, includePrerelease: Boolean,
+    ): Result<String> = repository.editRepository(currentRepoKey, newDisplayName, newRepoInput, includePrerelease)
     suspend fun add(input: String, app: InstalledAppInfo?, includePrerelease: Boolean) = repository.add(input, app, includePrerelease)
     fun associate(key: String, app: InstalledAppInfo?) = perform { repository.associate(key, app) }
     suspend fun loadHistory(key: String, force: Boolean) = repository.loadHistory(key, force)

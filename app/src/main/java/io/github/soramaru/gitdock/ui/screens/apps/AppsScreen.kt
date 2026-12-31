@@ -26,6 +26,7 @@ import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import io.github.soramaru.gitdock.data.discovery.InstalledAppInfo
 import io.github.soramaru.gitdock.data.download.ApkAssetSelector
 import io.github.soramaru.gitdock.data.local.CheckStatus
 import io.github.soramaru.gitdock.data.local.RepoSource
@@ -53,6 +54,11 @@ fun AppsScreen(
     modifier: Modifier = Modifier,
 ) {
     val repos by model.repos.collectAsStateWithLifecycle()
+    val candidates by model.discoveryCandidates.collectAsStateWithLifecycle()
+    var review by rememberSaveable { mutableStateOf(false) }
+    var unmatched by rememberSaveable { mutableStateOf(false) }
+    var initialApp by remember { mutableStateOf<InstalledAppInfo?>(null) }
+    var editing by remember { mutableStateOf<TrackedRepoEntity?>(null) }
     val preferences by model.preferences.collectAsStateWithLifecycle()
     val counts = remember(repos) { RepoFilter.entries.associateWith { repos.count(it::matches) } }
     val updates = counts.getValue(RepoFilter.UPDATE)
@@ -69,6 +75,9 @@ fun AppsScreen(
             query = ""
             searchOpen = false
             add = false
+            initialApp = null
+            review = false
+            unmatched = false
             listState.scrollToItem(0)
             onHandled()
         }
@@ -94,7 +103,10 @@ fun AppsScreen(
                 item {
                     Surface(shape = RoundedCornerShape(28.dp), color = MaterialTheme.colorScheme.primaryContainer) {
                         Column(Modifier.fillMaxWidth().animateContentSize().padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                            Text("船坞总览", style = MaterialTheme.typography.titleMedium)
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                Text("船坞总览", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                                TextButton(onClick = { unmatched = true }) { Text("未识别应用") }
+                            }
                             Text("上次扫描：${FormatUtils.relative(preferences.lastScanAt)}", style = MaterialTheme.typography.bodySmall)
                             Row(horizontalArrangement = Arrangement.spacedBy(26.dp)) {
                                 DockMetric(updates, "可更新")
@@ -114,6 +126,12 @@ fun AppsScreen(
                                 }
                             }
                         }
+                    }
+                }
+                if (candidates.isNotEmpty()) item {
+                    Surface(onClick = { review = true }, shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.tertiaryContainer) {
+                        Text("发现 ${candidates.size} 个待确认仓库 · 点击审核", Modifier.fillMaxWidth().padding(18.dp),
+                            style = MaterialTheme.typography.titleMedium)
                     }
                 }
                 if (searchOpen) item {
@@ -136,11 +154,19 @@ fun AppsScreen(
                         }
                     }
                 }
-                items(visible, key = { it.repoKey }) { repo -> RepoCard(repo, model) { onOpen(repo.repoKey) } }
+                items(visible, key = { it.repoKey }) { repo -> RepoCard(repo, model, { editing = repo }) { onOpen(repo.repoKey) } }
             }
         }
     }
-    if (add) AddRepoBottomSheet(model, onDismiss = { add = false }, onAdded = { add = false; onOpen(it) })
+    editing?.let { EditRepoDialog(it, model, { editing = null }) { editing = null } }
+    if (review) DiscoveryCandidatesBottomSheet(model, candidates) { review = false }
+    if (unmatched) UnmatchedAppsBottomSheet(model, repos, { unmatched = false }) {
+        initialApp = it
+        unmatched = false
+        add = true
+    }
+    if (add) AddRepoBottomSheet(model, onDismiss = { add = false; initialApp = null },
+        onAdded = { add = false; initialApp = null; onOpen(it) }, initialApp = initialApp)
 }
 
 @Composable
@@ -152,7 +178,7 @@ private fun DockMetric(count: Int, label: String) {
 }
 
 @Composable
-private fun RepoCard(repo: TrackedRepoEntity, model: GitDockViewModel, onOpen: () -> Unit) {
+private fun RepoCard(repo: TrackedRepoEntity, model: GitDockViewModel, onEdit: () -> Unit, onOpen: () -> Unit) {
     val tasks by model.downloads.tasks.collectAsStateWithLifecycle()
     val choice = remember(repo.latestAssetsJson) { ApkAssetSelector.recommend(decodeAssets(repo.latestAssetsJson), android.os.Build.SUPPORTED_ABIS.toList()) }
     val tag = repo.latestTagName
@@ -166,7 +192,7 @@ private fun RepoCard(repo: TrackedRepoEntity, model: GitDockViewModel, onOpen: (
                     Hint("${repo.owner}/${repo.repo}")
                 }
                 Hint(if (repo.source == RepoSource.AUTO_SCAN) "自动发现" else "手动添加")
-                RepoMenu(repo, model)
+                RepoMenu(repo, model, onEdit)
             }
             StatusBadge(repo)
             repo.lastError?.let { Hint(it) }
@@ -179,7 +205,7 @@ private fun RepoCard(repo: TrackedRepoEntity, model: GitDockViewModel, onOpen: (
 }
 
 @Composable
-private fun RepoMenu(repo: TrackedRepoEntity, model: GitDockViewModel) {
+private fun RepoMenu(repo: TrackedRepoEntity, model: GitDockViewModel, onEdit: () -> Unit) {
     var expanded by remember { mutableStateOf(false) }
     var log by remember { mutableStateOf(false) }
     Box {
@@ -188,6 +214,7 @@ private fun RepoMenu(repo: TrackedRepoEntity, model: GitDockViewModel) {
             DropdownMenuItem(text = { Text("检查更新") }, enabled = repo.checkStatus != CheckStatus.CHECKING,
                 onClick = { expanded = false; model.check(repo.repoKey) })
             DropdownMenuItem(text = { Text("查看更新日志") }, onClick = { expanded = false; log = true })
+            DropdownMenuItem(text = { Text("编辑名称与链接") }, onClick = { expanded = false; onEdit() })
             DropdownMenuItem(text = { Text("移除追踪") }, onClick = {
                 expanded = false
                 model.remove(repo.repoKey, false) {}

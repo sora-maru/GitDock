@@ -130,6 +130,21 @@ class OnlineCatalogResolverTest {
         }
     }
 
+    @Test fun manualScanRetriesCachedMissButKeepsConfirmedHits() = runBlocking {
+        MockWebServer().use { server ->
+            server.start()
+            val cache = MemoryCache()
+            cache.save(OnlineLookupCacheEntity("app.retry", null, null, "none", System.currentTimeMillis()))
+            val resolver = OnlineCatalogResolver(OkHttpClient(), cache, server.url("/fdroid/"), server.url("/izzy/"))
+            assertNull(resolver.resolve("app.retry"))
+            assertEquals(0, server.requestCount)
+            server.enqueue(MockResponse().setBody("SourceCode: https://github.com/example/project"))
+            assertEquals(expected, resolver.resolve("app.retry", retryMiss = true))
+            assertEquals(expected, resolver.resolve("app.retry", retryMiss = true))
+            assertEquals(1, server.requestCount)
+        }
+    }
+
     @Test fun temporaryHttpFailureIsNotCachedAsMissing() = runBlocking {
         MockWebServer().use { server ->
             server.start()

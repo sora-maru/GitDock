@@ -129,7 +129,11 @@ private fun GitDockRoot(model: GitDockViewModel, requests: Channel<DockTab>) {
                 SettingsScreen(model, onOpen = { navigation.navigate("detail/${Uri.encode(it)}") })
             }
             composable("detail/{key}") { entry ->
-                RepoDetailScreen(requireNotNull(entry.arguments?.getString("key")), model, { navigation.popBackStack() }, Modifier.navigationBarsPadding())
+                RepoDetailScreen(requireNotNull(entry.arguments?.getString("key")), model, { navigation.popBackStack() }, Modifier.navigationBarsPadding()) { updated ->
+                    navigation.navigate("detail/${Uri.encode(updated)}") {
+                        popUpTo(entry.destination.id) { inclusive = true }
+                    }
+                }
             }
         }
     }

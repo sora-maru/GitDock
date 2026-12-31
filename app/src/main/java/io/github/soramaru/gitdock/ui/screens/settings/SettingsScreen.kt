@@ -75,11 +75,17 @@ fun SettingsScreen(model: GitDockViewModel, onOpen: (String) -> Unit, modifier: 
             item { BackgroundSettings(model, preferences) }
             item { InstallSettings(model, preferences.installMode) }
             item {
-                SettingsGroup(Icons.Default.Apps, "自动扫描与映射库更新") {
+                SettingsGroup(Icons.Default.Apps, "自动扫描与检查") {
                     Toggle(Icons.Default.Search, "启动时扫描本机应用", "上次扫描：${FormatUtils.relative(preferences.lastScanAt)}",
                         preferences.autoScanOnLaunch) { model.settingsAction { setAutoScan(it) } }
-                    Toggle(Icons.Default.Public, "匹配在线开源索引", "用未匹配的包名查询 F-Droid 与 IzzyOnDroid 公开索引。",
+                    Toggle(Icons.Default.Public, "匹配在线开源索引", "用包名查询 F-Droid 与 IzzyOnDroid，并核验包名对应的 GitHub 仓库。",
                         preferences.enableOnlineCatalogMatch) { model.setOnlineCatalog(it) }
+                    Toggle(Icons.Default.ManageSearch, "深度扫描本地 APK 线索",
+                        "本地读取 APK 内的 GitHub 链接，在线核验发布资产，识别未上架 F-Droid 的独立应用。",
+                        preferences.enableApkDeepScan) { model.setApkDeepScan(it) }
+                    Toggle(Icons.Default.AccountCircle, "匹配我的 GitHub 仓库",
+                        "配置 Token 后，比对账号下可访问的公开和私有 APK 仓库。",
+                        preferences.enableUserRepoMatch, preferences.githubToken.isNotBlank()) { model.setUserRepoMatch(it) }
                     Toggle(Icons.Default.Refresh, "启动时检查更新", "刷新所有追踪仓库的发布版本", preferences.autoCheckOnLaunch) {
                         model.settingsAction { setAutoCheck(it) }
                     }
@@ -282,7 +288,7 @@ private fun TokenDialog(model: GitDockViewModel, initial: String, dismiss: () ->
     val scope = rememberCoroutineScope()
     AlertDialog(onDismissRequest = dismiss, title = { Text("GitHub Token") }, text = {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Hint("只需要读取公开信息的权限。Token 加密保存在本机，留空保存即可清除。")
+            Hint("仅为需要匹配的私有仓库授予读取权限。Token 加密保存在本机，留空保存即可清除。")
             OutlinedTextField(value, { value = it; error = null }, singleLine = true, enabled = !checking,
                 visualTransformation = PasswordVisualTransformation(), label = { Text("个人访问令牌") })
             if (checking) LinearProgressIndicator(Modifier.fillMaxWidth())

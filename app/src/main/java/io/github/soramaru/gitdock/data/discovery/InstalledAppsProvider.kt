@@ -12,7 +12,14 @@ import kotlinx.coroutines.withContext
 
 private val systemFlags = ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP
 
-data class InstalledAppInfo(val packageName: String, val appName: String, val versionName: String?, val versionCode: Long)
+data class InstalledAppInfo(
+    val packageName: String,
+    val appName: String,
+    val versionName: String?,
+    val versionCode: Long,
+    val sourceDir: String? = null,
+    val lastUpdateTime: Long = 0L,
+)
 
 class InstalledAppsProvider(context: Context) {
     private val packages = context.applicationContext.packageManager
@@ -29,7 +36,8 @@ class InstalledAppsProvider(context: Context) {
                 val info = if (Build.VERSION.SDK_INT >= 33) {
                     packages.getPackageInfo(name, PackageManager.PackageInfoFlags.of(0))
                 } else packages.getPackageInfo(name, 0)
-                name to InstalledAppInfo(name, name, info.versionName, PackageInfoCompat.getLongVersionCode(info))
+                name to InstalledAppInfo(name, name, info.versionName, PackageInfoCompat.getLongVersionCode(info),
+                    info.applicationInfo?.sourceDir, info.lastUpdateTime)
             } catch (_: PackageManager.NameNotFoundException) {
                 null
             }
@@ -43,10 +51,11 @@ class InstalledAppsProvider(context: Context) {
         } else packages.getInstalledPackages(0)
         installed.mapNotNull { info ->
             val app = info.applicationInfo ?: return@mapNotNull null
-            if (info.packageName == BuildConfig.APPLICATION_ID || app.flags and systemFlags == ApplicationInfo.FLAG_SYSTEM) {
+            if (info.packageName == BuildConfig.APPLICATION_ID || app.flags and systemFlags != 0) {
                 return@mapNotNull null
             }
-            InstalledAppInfo(info.packageName, app.loadLabel(packages).toString(), info.versionName, PackageInfoCompat.getLongVersionCode(info))
+            InstalledAppInfo(info.packageName, app.loadLabel(packages).toString(), info.versionName,
+                PackageInfoCompat.getLongVersionCode(info), app.sourceDir, info.lastUpdateTime)
         }.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.appName })
     }
 }

@@ -19,10 +19,10 @@ import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun AddRepoBottomSheet(model: GitDockViewModel, onDismiss: () -> Unit, onAdded: (String) -> Unit) {
+fun AddRepoBottomSheet(model: GitDockViewModel, onDismiss: () -> Unit, onAdded: (String) -> Unit, initialApp: InstalledAppInfo? = null) {
     var input by rememberSaveable { mutableStateOf("") }
     var prerelease by rememberSaveable { mutableStateOf(false) }
-    var selected by remember { mutableStateOf<InstalledAppInfo?>(null) }
+    var selected by remember(initialApp) { mutableStateOf(initialApp) }
     var picker by remember { mutableStateOf(false) }
     var adding by remember { mutableStateOf(false) }
     var failure by remember { mutableStateOf<String?>(null) }
