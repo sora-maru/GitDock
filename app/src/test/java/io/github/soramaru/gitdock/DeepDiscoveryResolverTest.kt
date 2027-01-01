@@ -12,6 +12,8 @@ import io.github.soramaru.gitdock.data.remote.AnonymousDiscoveryBudget
 import io.github.soramaru.gitdock.data.remote.GitHubApiClient
 import io.github.soramaru.gitdock.data.remote.gitDockJson
 import io.github.soramaru.gitdock.data.repository.failureMessage
+import io.github.soramaru.gitdock.data.repository.matchOnlineRemainder
+import io.github.soramaru.gitdock.data.repository.preservePendingCandidates
 import io.github.soramaru.gitdock.domain.RepoCoordinates
 import java.io.File
 import java.io.IOException
@@ -146,6 +148,24 @@ class DeepDiscoveryResolverTest {
         val authenticated = settings.copy(githubToken = "sample", enableUserRepoMatch = false)
         assertEquals(2, resolver.resolve(listOf(app), authenticated).single().candidates.size)
         assertEquals(7, server.requestCount)
+    }
+
+    @Test fun anonymousWeakLinkSkipKeepsManualCandidateOutOfOnlineLookup() = runBlocking {
+        writeApk("https://github.com/team/library")
+        val background = resolver.resolve(listOf(app), settings).single()
+        release()
+        val manual = resolver.resolve(listOf(app), settings, force = true).single()
+        val pending = manual.candidates.single()
+        assertEquals(app.lastUpdateTime, pending.apkLastModified)
+        assertFalse(manual.skippedWeakLinks)
+        assertTrue(background.skippedWeakLinks)
+        assertTrue(background.preservePendingCandidates(manual = false))
+        assertFalse(background.preservePendingCandidates(manual = true))
+        assertFalse(background.copy(skippedWeakLinks = false).preservePendingCandidates(manual = false))
+        matchOnlineRemainder(listOf(background), setOf(pending.packageName),
+            lookup = { error("已有同版手动候选，不应查询在线索引") },
+            save = { error("不应覆盖手动候选") })
+        assertEquals(1, server.requestCount)
     }
 
     @Test fun offlineManualScanRetainsExtractedCoordinatesAndDiagnosis() = runBlocking {

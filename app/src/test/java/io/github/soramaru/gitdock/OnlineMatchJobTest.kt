@@ -5,6 +5,9 @@ import io.github.soramaru.gitdock.data.discovery.DiscoveryMatch
 import io.github.soramaru.gitdock.data.discovery.InstalledAppInfo
 import io.github.soramaru.gitdock.data.discovery.OnlineMatchJob
 import io.github.soramaru.gitdock.data.local.DiscoveryCandidateEntity
+import io.github.soramaru.gitdock.data.local.RepoSource
+import io.github.soramaru.gitdock.data.local.TrackedRepoEntity
+import io.github.soramaru.gitdock.data.repository.OnlineMatchRound
 import io.github.soramaru.gitdock.data.repository.matchOnlineRemainder
 import io.github.soramaru.gitdock.domain.RepoCoordinates
 import kotlinx.coroutines.CompletableDeferred
@@ -20,9 +23,53 @@ import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Test
 
 class OnlineMatchJobTest {
+    private val coords = RepoCoordinates("owner", "shared")
+    private val first = InstalledAppInfo("app.first", "First", "1", 1)
+    private val original = TrackedRepoEntity(coords.key, coords.owner, coords.repo, first.appName,
+        packageName = first.packageName, discoveredPackageName = first.packageName, source = RepoSource.AUTO_SCAN)
+
+    private fun match(name: String) = DiscoveryMatch(first.copy(packageName = name), coords, name)
+
+    @Test fun conflictingPackageRollsBackOnlyTheFirstAutomaticInsert() = runTest {
+        val rows = mutableMapOf<String, TrackedRepoEntity>()
+        val round = OnlineMatchRound({ rows[it] }) { rows.remove(it) }
+        val added = round.record(match(first.packageName)) {
+            rows[coords.key] = original
+            listOf(coords.key)
+        }
+        assertEquals(listOf(coords.key), added)
+        round.record(match(first.packageName)) { error("重复命中不应重新插入") }
+        assertEquals(original, rows[coords.key])
+        rows[coords.key] = original.copy(lastCheckedAt = 123L, latestTagName = "v2")
+        round.record(match("app.second")) { error("冲突包不应抢绑") }
+        assertNull(rows[coords.key])
+        round.record(match("app.third")) { error("后续命中不应重新绑定") }
+        assertNull(rows[coords.key])
+    }
+
+    @Test fun conflictPreservesExistingEditedAndReplacedRows() = runTest {
+        val existing = OnlineMatchRound({ original }) { error("不应撤销此前已有的仓库") }
+        existing.record(match(first.packageName)) { emptyList() }
+        existing.record(match("app.second")) { error("不应重复插入") }
+        for (edited in listOf(
+            original.copy(displayName = "Renamed", customDisplayName = true),
+            original.copy(includePrerelease = true),
+            original.copy(autoLink = false),
+            original.copy(addedAt = original.addedAt + 1),
+            original.copy(source = RepoSource.MANUAL),
+        )) {
+            var row = original
+            val round = OnlineMatchRound({ row }) { error("不应撤销用户编辑或重新添加的仓库") }
+            round.record(match(first.packageName)) { listOf(coords.key) }
+            row = edited
+            round.record(match("app.second")) { error("不应重新绑定") }
+        }
+    }
+
     @OptIn(ExperimentalCoroutinesApi::class)
     @Test fun onlineHitsAreSavedBeforeCancellationAndOnlyMissesReachTheCatalog() = runTest {
         val job = OnlineMatchJob(backgroundScope)

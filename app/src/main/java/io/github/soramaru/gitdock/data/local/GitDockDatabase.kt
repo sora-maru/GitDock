@@ -120,6 +120,8 @@ interface DiscoveryCandidateDao {
     suspend fun packages(): List<String>
     @Query("DELETE FROM discovery_candidates WHERE packageName = :name")
     suspend fun deletePackage(name: String)
+    @Query("DELETE FROM discovery_candidates WHERE packageName = :name AND apkLastModified != :modified")
+    suspend fun deleteOtherVersions(name: String, modified: Long)
     @Query("DELETE FROM discovery_candidates WHERE repoKey = :key")
     suspend fun deleteRepo(key: String)
     @Query("DELETE FROM discovery_candidates WHERE isPrivate = 1")

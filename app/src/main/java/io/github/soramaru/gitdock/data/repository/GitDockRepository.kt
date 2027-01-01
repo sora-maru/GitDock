@@ -158,6 +158,39 @@ internal fun DeepResult.failureMessage(): String? {
     return "在 APK 中发现 ${hint.owner}/${hint.repo}，但连接 GitHub API 失败/受限，请检查网络或配置 Token 后重试，也可直接手动绑定"
 }
 
+internal fun DeepResult.preservePendingCandidates(manual: Boolean) =
+    !manual && candidates.isEmpty() && skippedWeakLinks
+
+internal class OnlineMatchRound(
+    private val find: suspend (String) -> TrackedRepoEntity?,
+    private val rollback: suspend (String) -> Unit,
+) {
+    private val seenOnlineRepos = ConcurrentHashMap<String, String>()
+    private val addedOnlineByRepo = mutableMapOf<String, TrackedRepoEntity>()
+
+    suspend fun record(match: DiscoveryMatch, save: suspend () -> List<String>): List<String> {
+        val key = match.coordinates.key
+        val name = match.app.packageName
+        val first = seenOnlineRepos.putIfAbsent(key, name)
+        if (first == null) {
+            val added = save()
+            if (key in added) addedOnlineByRepo[key] = requireNotNull(find(key))
+            return added
+        }
+        if (first == name) return emptyList()
+        val original = addedOnlineByRepo.remove(key) ?: return emptyList()
+        val current = find(key) ?: return emptyList()
+        if (current.source == RepoSource.AUTO_SCAN && current.addedAt == original.addedAt &&
+            current.packageName == first && current.discoveredPackageName == first && current.autoLink &&
+            current.owner == original.owner && current.repo == original.repo &&
+            current.displayName == original.displayName && !current.customDisplayName &&
+            current.includePrerelease == original.includePrerelease && current.isPrivate == original.isPrivate) {
+            rollback(key)
+        }
+        return emptyList()
+    }
+}
+
 internal suspend fun matchOnlineRemainder(
     results: List<DeepResult>, excluded: Set<String>,
     lookup: suspend (InstalledAppInfo) -> DiscoveryMatch?,
@@ -289,13 +322,18 @@ class GitDockRepository(
 
         val excluded = pending.packages().toMutableSet()
         tracked.getAll().mapNotNullTo(excluded) { it.packageName }
+        val round = OnlineMatchRound(tracked::get) { key ->
+            cache.delete(key)
+            tracked.delete(key)
+        }
         matchOnlineRemainder(results, excluded, lookup = { app ->
             deepScanState.value = "正在匹配在线开源索引…"
             discovery.discoverOnline(app)
         }) { match ->
             val keys = database.withTransaction {
+                requireEpoch(epoch)
                 if (pending.count(match.app.packageName) > 0) return@withTransaction emptyList<String>()
-                saveMatches(listOf(match), epoch = epoch)
+                round.record(match) { saveMatches(listOf(match), epoch = epoch) }
             }
             if (checkOnlineResults && keys.isNotEmpty() && api.activeLimit() == null) checkBatch(keys)
         }
@@ -341,7 +379,10 @@ class GitDockRepository(
                 scanCache.setVerification(name, app.lastUpdateTime, if (result.incomplete) 0L else app.lastUpdateTime)
                 if (result.incomplete && result.candidates.isEmpty()) continue
                 if (manual && result.candidates.isNotEmpty()) ignored.delete(name)
-                if (!result.incomplete) pending.deletePackage(name)
+                if (!result.incomplete) {
+                    if (result.preservePendingCandidates(manual)) pending.deleteOtherVersions(name, app.lastUpdateTime)
+                    else pending.deletePackage(name)
+                }
                 val candidate = result.candidates.singleOrNull()
                 if (candidate != null && result.automatic && occurrences[candidate.repoKey] == 1) {
                     matches.add(DiscoveryMatch(app, RepoCoordinates(candidate.owner, candidate.repo), app.appName,
@@ -359,10 +400,7 @@ class GitDockRepository(
         val result = if (local == null) {
             deep.resolve(listOf(app), settings, force = true, ignored = ignoredPairs()).single()
         } else null
-        if (result != null) {
-            saveDeepResults(listOf(result), epoch, manual = true)
-            if (result.candidates.isEmpty()) result.failureMessage()?.let { return@manual it }
-        }
+        if (result != null) saveDeepResults(listOf(result), epoch, manual = true)
         val direct = local ?: if (settings.enableOnlineCatalogMatch && result?.candidates.isNullOrEmpty() &&
             pending.count(app.packageName) == 0) {
             discovery.discoverOnline(app, retryMiss = true)
@@ -380,7 +418,8 @@ class GitDockRepository(
         when {
             count > 0 -> "发现 $count 个候选"
             direct != null || !result?.candidates.isNullOrEmpty() -> "对应仓库已在追踪列表中，请在详情页关联应用"
-            result?.incomplete == true -> api.activeLimit()?.let(::errorMessage) ?: "深度扫描未完成，请检查 APK 读取权限或网络后重试"
+            result?.incomplete == true -> result.failureMessage() ?: api.activeLimit()?.let(::errorMessage)
+                ?: "深度扫描未完成，请检查 APK 读取权限或网络后重试"
             else -> "未在 APK 或在线索引中找到对应 GitHub 仓库"
         }
     }

@@ -31,6 +31,7 @@ internal data class DeepResult(
     val automaticProbe: ProbeResult? = null,
     val extractedHint: RepoCoordinates? = null,
     val verificationFailed: Boolean = false,
+    val skippedWeakLinks: Boolean = false,
 )
 
 internal fun ApkScanCacheEntity.verifiedFor(app: InstalledAppInfo) = app.lastUpdateTime > 0L &&
@@ -46,6 +47,7 @@ internal class DeepDiscoveryResolver(private val api: GitHubApiClient, private v
         val hints: List<Hint>,
         val extractedHint: RepoCoordinates?,
         val incomplete: Boolean,
+        val skippedWeakLinks: Boolean,
     )
 
     suspend fun resolve(
@@ -108,10 +110,11 @@ internal class DeepDiscoveryResolver(private val api: GitHubApiClient, private v
         val hints = mutableListOf<Hint>()
         val signals = if (settings.enableApkDeepScan) scan(app) else emptyList()
         val anonymous = settings.githubToken.isBlank() && !force
-        val eligible = signals.orEmpty().filterNot { signal ->
+        val available = signals.orEmpty().filterNot { excluded(it.coordinates.key) }
+        val eligible = available.filterNot { signal ->
             val coords = signal.coordinates
-            excluded(coords.key) || (anonymous && signal.signalType == ApkSignalType.REPO_LINK &&
-                tokens.similarity(coords.repo) == 0 && !tokens.ownerMatches(coords.owner))
+            anonymous && signal.signalType == ApkSignalType.REPO_LINK &&
+                tokens.similarity(coords.repo) == 0 && !tokens.ownerMatches(coords.owner)
         }.sortedByDescending { it.score }
         for (signal in if (force) eligible else eligible.take(2)) {
             hints.add(Hint(signal.coordinates, signal.reason, signal.score, tokens.supports(signal)))
@@ -125,7 +128,7 @@ internal class DeepDiscoveryResolver(private val api: GitHubApiClient, private v
             }
         }
         return AppHints(app, hints, signals?.maxByOrNull { it.score }?.coordinates,
-            signals == null || (!force && eligible.size > 2))
+            signals == null || (!force && eligible.size > 2), skippedWeakLinks = eligible.size < available.size)
     }
 
     private suspend fun verify(item: AppHints, token: String, force: Boolean, privacy: Map<String, Boolean>): DeepResult {
@@ -164,7 +167,7 @@ internal class DeepDiscoveryResolver(private val api: GitHubApiClient, private v
         val incomplete = item.incomplete || verificationFailed
         val automatic = !incomplete && candidates.size == 1 && automaticProbe != null
         return DeepResult(app, candidates, automatic, incomplete, automaticProbe.takeIf { automatic },
-            item.extractedHint, verificationFailed)
+            item.extractedHint, verificationFailed, item.skippedWeakLinks)
     }
 
     private suspend fun scan(app: InstalledAppInfo): List<ApkGithubSignal>? {
