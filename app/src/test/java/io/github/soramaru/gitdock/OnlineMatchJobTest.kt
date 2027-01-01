@@ -1,6 +1,12 @@
 package io.github.soramaru.gitdock
 
+import io.github.soramaru.gitdock.data.discovery.DeepResult
+import io.github.soramaru.gitdock.data.discovery.DiscoveryMatch
+import io.github.soramaru.gitdock.data.discovery.InstalledAppInfo
 import io.github.soramaru.gitdock.data.discovery.OnlineMatchJob
+import io.github.soramaru.gitdock.data.local.DiscoveryCandidateEntity
+import io.github.soramaru.gitdock.data.repository.matchOnlineRemainder
+import io.github.soramaru.gitdock.domain.RepoCoordinates
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
@@ -17,6 +23,31 @@ import org.junit.Assert.assertFalse
 import org.junit.Test
 
 class OnlineMatchJobTest {
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun onlineHitsAreSavedBeforeCancellationAndOnlyMissesReachTheCatalog() = runTest {
+        val job = OnlineMatchJob(backgroundScope)
+        val requested = mutableSetOf<String>()
+        val saved = mutableListOf<String>()
+        val candidate = DiscoveryCandidateEntity("app.review", "owner/repo", "owner", "repo", "Review", "APK", 75)
+        val results = listOf("app.slow", "app.fast", "app.bound", "app.review").map { name ->
+            val app = InstalledAppInfo(name, name, "1", 1)
+            DeepResult(app, listOf(candidate).filter { it.packageName == name }, automatic = false, incomplete = false)
+        }
+        job.start {
+            matchOnlineRemainder(results, setOf("app.bound"), lookup = { app ->
+                requested.add(app.packageName)
+                if (app.packageName == "app.slow") awaitCancellation()
+                DiscoveryMatch(app, RepoCoordinates("owner", "fast"), app.appName)
+            }) { saved.add(it.app.packageName) }
+        }
+        runCurrent()
+        assertEquals(setOf("app.slow", "app.fast"), requested)
+        assertEquals(listOf("app.fast"), saved)
+        job.cancel()
+        runCurrent()
+        assertEquals(listOf("app.fast"), saved)
+    }
+
     @Test fun credentialChangeWaitsForBothBackgroundAndManualScans() = runTest {
         val scans = OnlineMatchJob(backgroundScope)
         val finished = mutableSetOf<String>()

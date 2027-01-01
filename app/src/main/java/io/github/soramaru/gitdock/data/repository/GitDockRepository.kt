@@ -152,6 +152,26 @@ internal fun TrackedRepoEntity.edited(
     )
 }
 
+internal fun DeepResult.failureMessage(): String? {
+    val hint = extractedHint ?: return null
+    if (!verificationFailed) return null
+    return "在 APK 中发现 ${hint.owner}/${hint.repo}，但连接 GitHub API 失败/受限，请检查网络或配置 Token 后重试，也可直接手动绑定"
+}
+
+internal suspend fun matchOnlineRemainder(
+    results: List<DeepResult>, excluded: Set<String>,
+    lookup: suspend (InstalledAppInfo) -> DiscoveryMatch?,
+    save: suspend (DiscoveryMatch) -> Unit,
+) = coroutineScope {
+    for (result in results) {
+        if (result.candidates.isNotEmpty() || result.app.packageName in excluded) continue
+        launch {
+            val match = lookup(result.app) ?: return@launch
+            save(match)
+        }
+    }
+}
+
 class GitDockRepository(
     private val database: GitDockDatabase,
     private val api: GitHubApiClient,
@@ -172,9 +192,12 @@ class GitDockRepository(
     val discoveryCandidates = pending.observeAll()
     private val permits = Semaphore(4)
     private val scanLock = Mutex()
+    private val deepScanLock = Mutex()
     private val bulkLock = Mutex()
     private val checks = ConcurrentHashMap<String, Mutex>()
     private val scanningState = MutableStateFlow(false)
+    private val deepScanState = MutableStateFlow<String?>(null)
+    val deepScanStatus = deepScanState.asStateFlow()
     private val refreshingState = MutableStateFlow(false)
     val scanning = scanningState.asStateFlow()
     val refreshing = refreshingState.asStateFlow()
@@ -229,30 +252,52 @@ class GitDockRepository(
                     unchanged.add(name)
                 }
             }
-            if (unmatched.isNotEmpty() && settings.discoveryEnabled()) {
+            val remaining = unmatched.filterNot { it.packageName in unchanged }
+            if (remaining.isNotEmpty() && settings.discoveryEnabled()) {
                 onlineJob.start {
-                    try {
-                        val matches = if (settings.enableOnlineCatalogMatch) coroutineScope {
-                            unmatched.map { app -> async { discovery.discoverOnline(app) } }.awaitAll().filterNotNull()
-                        } else emptyList()
-                        val onlineKeys = if (matches.isEmpty()) emptyList() else saveMatches(matches, epoch = epoch)
-                        if (checkOnlineResults) checkBatch(onlineKeys)
-                        val known = matches.mapTo(mutableSetOf()) { it.app.packageName }
-                        val remaining = unmatched.filterNot { it.packageName in known || it.packageName in unchanged }
-                        val results = deep.resolve(remaining, settings, ignored = ignoredPairs())
-                        val keys = saveDeepResults(results, epoch)
-                        if (keys.isNotEmpty()) messages.emit("深度扫描已自动加入 ${keys.size} 个仓库")
-                        if (results.any { it.incomplete }) api.activeLimit()?.let { messages.emit(errorMessage(it)) }
-                    } catch (failure: CancellationException) {
-                        throw failure
-                    } catch (_: Exception) {
-                        messages.emit("在线匹配未完成，本机扫描结果已保留")
+                    deepScanLock.withLock {
+                        try {
+                            discoverRemaining(remaining, settings, epoch, checkOnlineResults)
+                        } catch (failure: CancellationException) {
+                            throw failure
+                        } catch (_: Exception) {
+                            messages.emit("后台匹配未完成，已保留此前的扫描结果")
+                        } finally {
+                            deepScanState.value = null
+                        }
                     }
                 }
             }
             added.size
         } finally {
             scanningState.value = false
+        }
+    }
+
+    private suspend fun discoverRemaining(
+        apps: List<InstalledAppInfo>, settings: UserPreferences, epoch: Long, checkOnlineResults: Boolean,
+    ) {
+        deepScanState.value = if (settings.enableApkDeepScan) "正在扫描本机 APK 线索…" else "正在收集深度发现候选…"
+        var added = 0
+        val results = deep.resolve(apps, settings, ignored = ignoredPairs(),
+            onVerifying = { deepScanState.value = "正在核验深度发现候选…" },
+            onResults = { batch -> added += saveDeepResults(batch, epoch).size },
+        )
+        if (added > 0) messages.emit("深度扫描已自动加入 $added 个仓库")
+        if (results.any { it.incomplete }) api.activeLimit()?.let { messages.emit(errorMessage(it)) }
+        if (!settings.enableOnlineCatalogMatch) return
+
+        val excluded = pending.packages().toMutableSet()
+        tracked.getAll().mapNotNullTo(excluded) { it.packageName }
+        matchOnlineRemainder(results, excluded, lookup = { app ->
+            deepScanState.value = "正在匹配在线开源索引…"
+            discovery.discoverOnline(app)
+        }) { match ->
+            val keys = database.withTransaction {
+                if (pending.count(match.app.packageName) > 0) return@withTransaction emptyList<String>()
+                saveMatches(listOf(match), epoch = epoch)
+            }
+            if (checkOnlineResults && keys.isNotEmpty() && api.activeLimit() == null) checkBatch(keys)
         }
     }
 
@@ -310,22 +355,32 @@ class GitDockRepository(
     suspend fun deepScan(app: InstalledAppInfo): String = onlineJob.manual { epoch ->
         val settings = preferences.values.first()
         scanCache.setVerification(app.packageName, app.lastUpdateTime, 0L)
-        val direct = discovery.matchLocal(app) ?: if (settings.enableOnlineCatalogMatch) {
+        val local = discovery.matchLocal(app)
+        val result = if (local == null) {
+            deep.resolve(listOf(app), settings, force = true, ignored = ignoredPairs()).single()
+        } else null
+        if (result != null) {
+            saveDeepResults(listOf(result), epoch, manual = true)
+            if (result.candidates.isEmpty()) result.failureMessage()?.let { return@manual it }
+        }
+        val direct = local ?: if (settings.enableOnlineCatalogMatch && result?.candidates.isNullOrEmpty() &&
+            pending.count(app.packageName) == 0) {
             discovery.discoverOnline(app, retryMiss = true)
         } else null
-        val result = if (direct == null) deep.resolve(listOf(app), settings, force = true, ignored = ignoredPairs()).single() else null
-        val keys = if (direct != null) database.withTransaction {
-            requireEpoch(epoch)
-            ignored.delete(app.packageName)
-            saveMatches(listOf(direct), epoch = epoch)
-        } else saveDeepResults(listOf(requireNotNull(result)), epoch, manual = true)
-        if (direct != null && keys.isNotEmpty()) scope.launch { checkBatch(keys) }
+        if (direct != null) {
+            val keys = database.withTransaction {
+                requireEpoch(epoch)
+                ignored.delete(app.packageName)
+                saveMatches(listOf(direct), epoch = epoch)
+            }
+            if (keys.isNotEmpty()) scope.launch { checkBatch(keys) }
+        }
         if (tracked.getAll().any { it.packageName == app.packageName }) return@manual "已自动加入"
         val count = pending.count(app.packageName)
         when {
             count > 0 -> "发现 $count 个候选"
-            result?.incomplete == true -> api.activeLimit()?.let(::errorMessage) ?: "深度扫描未完成，请检查 APK 读取权限或网络后重试"
             direct != null || !result?.candidates.isNullOrEmpty() -> "对应仓库已在追踪列表中，请在详情页关联应用"
+            result?.incomplete == true -> api.activeLimit()?.let(::errorMessage) ?: "深度扫描未完成，请检查 APK 读取权限或网络后重试"
             else -> "未在 APK 或在线索引中找到对应 GitHub 仓库"
         }
     }

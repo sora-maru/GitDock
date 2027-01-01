@@ -4,6 +4,7 @@ import io.github.soramaru.gitdock.data.remote.GitHubApiClient
 import io.github.soramaru.gitdock.data.remote.AnonymousDiscoveryBudget
 import io.github.soramaru.gitdock.data.remote.ApkReleaseProbe
 import io.github.soramaru.gitdock.data.remote.GitHubResult
+import io.github.soramaru.gitdock.data.remote.RateLimit
 import io.github.soramaru.gitdock.data.repository.checkBatch
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
@@ -36,23 +37,30 @@ class GitHubApiClientTest {
         fun budget() = AnonymousDiscoveryBudget({ persisted }, { persisted = it })
         val current = budget()
         val attempts = (1..50).map { async(Dispatchers.Default) { current.take(null, 100L) } }.awaitAll()
-        assertEquals(12, attempts.count { it })
+        assertEquals(18, attempts.count { it })
         val restarted = budget()
         assertFalse(restarted.take(null, 3_600_099L))
         assertTrue(restarted.take(null, 3_600_100L))
     }
 
     @Test fun each404FallbackCostsOneRequestAndUpdatesKeepTheirQuota() = runBlocking {
-        repeat(12) { server.enqueue(MockResponse().setResponseCode(404)) }
-        repeat(6) { index -> assertEquals(ApkReleaseProbe.ABSENT, api.hasApkRelease("owner", "repo$index", "")) }
+        repeat(18) { server.enqueue(MockResponse().setResponseCode(404)) }
+        repeat(9) { index -> assertEquals(ApkReleaseProbe.ABSENT, api.hasApkRelease("owner", "repo$index", "")) }
         server.enqueue(MockResponse().setBody("""{"id":7,"tag_name":"v7"}"""))
         assertEquals(ApkReleaseProbe.RATE_LIMITED, api.hasApkRelease("owner", "extra", ""))
-        assertEquals(12, server.requestCount)
+        assertEquals(18, server.requestCount)
         assertNull(api.activeLimit())
         assertTrue(api.getLatestRelease("owner", "tracked") is GitHubResult.Success)
         server.enqueue(MockResponse().setBody("""{"id":8,"tag_name":"v8"}"""))
         assertEquals(ApkReleaseProbe.ABSENT, api.probeRelease("owner", "extra", "", force = true).status)
-        assertEquals(14, server.requestCount)
+        assertEquals(20, server.requestCount)
+    }
+
+    @Test fun discoveryStopsBelowTwentyUntilReset() {
+        val budget = AnonymousDiscoveryBudget()
+        assertTrue(budget.take(RateLimit(20, 200L), 100L))
+        assertFalse(budget.take(RateLimit(19, 200L), 100L))
+        assertTrue(budget.take(RateLimit(19, 200L), 200L))
     }
 
     @Test fun lowRemainingQuotaStopsEvenTheFallbackButNotAuthenticatedDiscovery() = runBlocking {

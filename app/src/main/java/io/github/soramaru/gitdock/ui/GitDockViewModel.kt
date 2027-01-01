@@ -51,6 +51,7 @@ class GitDockViewModel(container: AppContainer) : ViewModel() {
     val repos = repository.repos.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
     val discoveryCandidates = repository.discoveryCandidates.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
     val scanning = repository.scanning
+    val deepScanStatus = repository.deepScanStatus
     val refreshing = repository.refreshing
     val ignored = repository.ignoredItems
     val ignoredCandidateCount = repository.ignoredCandidateCount

@@ -44,8 +44,8 @@ class AppContainer(application: Application) {
     val backup = BackupManager(database, preferences, application.contentResolver)
     val mirrorHealth = MirrorHealthChecker(network)
     private val budgetStore = application.getSharedPreferences("discovery_budget", android.content.Context.MODE_PRIVATE)
-    private val budget = AnonymousDiscoveryBudget({ budgetStore.getString("attempts", "").orEmpty() },
-        { attempts -> budgetStore.edit().putString("attempts", attempts).apply() })
+    private val budget = AnonymousDiscoveryBudget({ budgetStore.getString("attempts_v2", "").orEmpty() },
+        { attempts -> budgetStore.edit().putString("attempts_v2", attempts).apply() })
     val repository = GitDockRepository(database, GitHubApiClient(apiNetwork, budget = budget),
         AppDiscoveryEngine(InstalledAppsProvider(application), OnlineCatalogResolver(catalogNetwork, database.onlineLookupCache()), catalogs),
         preferences, scope)

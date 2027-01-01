@@ -1,17 +1,26 @@
 package io.github.soramaru.gitdock
 
+import io.github.soramaru.gitdock.data.discovery.ApkGithubExtractor
+import io.github.soramaru.gitdock.data.discovery.ApkSignalType
 import io.github.soramaru.gitdock.data.discovery.DeepDiscoveryResolver
 import io.github.soramaru.gitdock.data.discovery.InstalledAppInfo
 import io.github.soramaru.gitdock.data.discovery.verifiedFor
 import io.github.soramaru.gitdock.data.local.ApkScanCacheDao
 import io.github.soramaru.gitdock.data.local.ApkScanCacheEntity
 import io.github.soramaru.gitdock.data.preferences.UserPreferences
+import io.github.soramaru.gitdock.data.remote.AnonymousDiscoveryBudget
 import io.github.soramaru.gitdock.data.remote.GitHubApiClient
+import io.github.soramaru.gitdock.data.remote.gitDockJson
+import io.github.soramaru.gitdock.data.repository.failureMessage
+import io.github.soramaru.gitdock.domain.RepoCoordinates
 import java.io.File
+import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.encodeToString
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -24,17 +33,18 @@ class DeepDiscoveryResolverTest {
     private val server = MockWebServer()
     private lateinit var resolver: DeepDiscoveryResolver
     private val apk = File.createTempFile("discovery", ".apk")
-    private val app = InstalledAppInfo("com.nico.big_smallweekcalendar", "日历", "1", 1, apk.path, 123L)
+    private val app = InstalledAppInfo("com.nico.big_smallweekcalendar", "大小周日历", "1", 1, apk.path, 123L)
     private val settings = UserPreferences()
     private val calendar = "sora-maru/big_small_week_calendar"
     private val cache = object : ApkScanCacheDao {
-        var entry: ApkScanCacheEntity? = null
-        override suspend fun get(packageName: String) = entry?.takeIf { it.packageName == packageName }
-        override suspend fun save(item: ApkScanCacheEntity) { entry = item }
+        val entries = ConcurrentHashMap<String, ApkScanCacheEntity>()
+        val entry get() = entries[app.packageName]
+        override suspend fun get(packageName: String) = entries[packageName]
+        override suspend fun save(item: ApkScanCacheEntity) { entries[item.packageName] = item }
         override suspend fun setVerification(name: String, modified: Long, verified: Long) {
-            if (get(name)?.apkLastModified == modified) entry = entry?.copy(verifiedLastModified = verified)
+            get(name)?.takeIf { it.apkLastModified == modified }?.let { save(it.copy(verifiedLastModified = verified)) }
         }
-        override suspend fun invalidateVerification() { entry = entry?.copy(verifiedLastModified = 0L) }
+        override suspend fun invalidateVerification() { entries.replaceAll { _, item -> item.copy(verifiedLastModified = 0L) } }
     }
 
     @Before fun start() {
@@ -75,13 +85,87 @@ class DeepDiscoveryResolverTest {
         assertTrue(resolver.resolve(listOf(app.copy(lastUpdateTime = 124)), settings).single().candidates.isEmpty())
     }
 
-    @Test fun multipleValidReleasesAndOrdinaryLinksRequireConfirmation() = runBlocking {
+    @Test fun anonymousDiscoverySkipsFifteenUnrelatedLinksAndFindsCalendarLastInAlphabet() = runBlocking {
+        var attempts = ""
+        val budget = AnonymousDiscoveryBudget(persist = { attempts = it })
+        val api = GitHubApiClient(OkHttpClient(), server.url("/"), budget)
+        val commercial = List(15) { index ->
+            val other = app.copy(packageName = "com.vendor.product$index", appName = "App $index", sourceDir = null)
+            val signals = ApkGithubExtractor.extractCandidatesFromBytes(
+                "https://github.com/dependency/library$index".toByteArray(), other.packageName, other.appName)
+            assertEquals(ApkSignalType.REPO_LINK, signals.single().signalType)
+            assertEquals(45, signals.single().score)
+            cache.save(ApkScanCacheEntity(other.packageName, other.lastUpdateTime, gitDockJson.encodeToString(signals)))
+            other
+        }.sortedBy { it.appName }
+        writeApk("https://api.github.com/repos/$calendar/releases/latest")
+        release()
+        val results = DeepDiscoveryResolver(api, cache).resolve(commercial + app, settings)
+        val match = results.single { it.automatic }
+        assertEquals(app, match.app)
+        assertEquals(calendar, match.candidates.single().repoKey)
+        assertEquals(98, match.candidates.single().confidence)
+        assertEquals(15, results.count { !it.incomplete && it.candidates.isEmpty() })
+        assertEquals(1, server.requestCount)
+        assertEquals("/repos/$calendar/releases/latest", server.takeRequest().path)
+        assertEquals(1, attempts.split(',').count { it.isNotBlank() })
+    }
+
+    @Test fun strongestAppIsSavedBeforeLowerScoredProbesBegin() = runBlocking {
+        val other = app.copy(packageName = "io.github.maker.Other", appName = "Alpha", sourceDir = null)
+        writeApk("https://api.github.com/repos/$calendar/releases/latest https://github.com/vendor/library")
+        release()
+        release()
+        val saved = mutableListOf<String>()
+        resolver.resolve(listOf(other, app), settings, onVerifying = {
+            assertNotNull(cache.entry)
+            assertEquals(0, server.requestCount)
+        }, onResults = { batch ->
+            saved.add(batch.single().app.packageName)
+            assertEquals(saved.size, server.requestCount)
+        })
+        assertEquals(listOf(app.packageName, other.packageName), saved)
+        assertEquals("/repos/$calendar/releases/latest", server.takeRequest().path)
+        assertEquals("/repos/maker/Other/releases/latest", server.takeRequest().path)
+    }
+
+    @Test fun weakLinksRemainAvailableToManualAndAuthenticatedScans() = runBlocking {
+        writeApk("https://github.com/team/one https://github.com/team/two https://github.com/team/three")
+        val skipped = resolver.resolve(listOf(app), settings).single()
+        assertFalse(skipped.incomplete)
+        assertTrue(skipped.candidates.isEmpty())
+        assertEquals(0, server.requestCount)
+        repeat(3) { release() }
+        val manual = resolver.resolve(listOf(app), settings, force = true).single()
+        assertEquals(3, manual.candidates.size)
+        assertFalse(manual.automatic)
+        repeat(2) {
+            release()
+            server.enqueue(MockResponse().setBody("""{"name":"repo","owner":{"login":"team"}}"""))
+        }
+        val authenticated = settings.copy(githubToken = "sample", enableUserRepoMatch = false)
+        assertEquals(2, resolver.resolve(listOf(app), authenticated).single().candidates.size)
+        assertEquals(7, server.requestCount)
+    }
+
+    @Test fun offlineManualScanRetainsExtractedCoordinatesAndDiagnosis() = runBlocking {
+        writeApk("https://api.github.com/repos/$calendar/releases/latest")
+        val offline = OkHttpClient.Builder().addInterceptor { throw IOException("offline") }.build()
+        val result = DeepDiscoveryResolver(GitHubApiClient(offline, server.url("/")), cache)
+            .resolve(listOf(app), settings, force = true).single()
+        assertTrue(result.incomplete)
+        assertEquals(RepoCoordinates("sora-maru", "big_small_week_calendar"), result.extractedHint)
+        assertEquals("在 APK 中发现 $calendar，但连接 GitHub API 失败/受限，请检查网络或配置 Token 后重试，也可直接手动绑定",
+            result.failureMessage())
+    }
+
+    @Test fun multipleValidReleasesRequireConfirmationAndUnrelatedLinkIsSkipped() = runBlocking {
         writeApk("https://github.com/team/one/releases https://github.com/team/two/releases/latest https://github.com/team/three")
         release()
         release()
         val result = resolver.resolve(listOf(app), settings).single()
         assertFalse(result.automatic)
-        assertTrue(result.incomplete)
+        assertFalse(result.incomplete)
         assertEquals(setOf("team/one", "team/two"), result.candidates.map { it.repoKey }.toSet())
         assertEquals(2, server.requestCount)
         writeApk("https://github.com/team/one")
@@ -97,7 +181,7 @@ class DeepDiscoveryResolverTest {
     }
 
     @Test fun unverifiedThirdCompetitorPreventsAutomaticBinding() = runBlocking {
-        writeApk("https://api.github.com/repos/$calendar/releases/latest https://github.com/team/one https://github.com/team/two")
+        writeApk("https://api.github.com/repos/$calendar/releases/latest https://github.com/team/one/releases https://github.com/team/two/releases")
         release()
         server.enqueue(MockResponse().setBody("""{"id":2,"tag_name":"v2"}"""))
         val result = resolver.resolve(listOf(app), settings).single()

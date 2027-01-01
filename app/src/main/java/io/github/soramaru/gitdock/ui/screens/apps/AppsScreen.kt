@@ -64,6 +64,7 @@ fun AppsScreen(
     val updates = counts.getValue(RepoFilter.UPDATE)
     val listState = rememberLazyListState()
     val scanning by model.scanning.collectAsStateWithLifecycle()
+    val deepScanStatus by model.deepScanStatus.collectAsStateWithLifecycle()
     val refreshing by model.refreshing.collectAsStateWithLifecycle()
     var add by rememberSaveable { mutableStateOf(false) }
     var searchOpen by rememberSaveable { mutableStateOf(false) }
@@ -123,6 +124,14 @@ fun AppsScreen(
                                 }
                                 FilledTonalButton(onClick = { model.refresh() }, enabled = !refreshing) {
                                     Icon(Icons.Default.Refresh, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("检查更新")
+                                }
+                            }
+                            deepScanStatus?.let { status ->
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text(status, style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer)
+                                    LinearProgressIndicator(Modifier.fillMaxWidth().height(3.dp),
+                                        trackColor = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.12f))
                                 }
                             }
                         }

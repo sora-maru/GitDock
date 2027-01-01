@@ -67,7 +67,7 @@ internal class AnonymousDiscoveryBudget(
     fun available(rate: RateLimit?, now: Long = System.currentTimeMillis()): Boolean {
         if ((rate?.remaining ?: 20) < 20 && (rate?.resetAt ?: Long.MAX_VALUE) > now) return false
         attempts.removeAll { now - it >= 3_600_000L }
-        return attempts.size < 12
+        return attempts.size < 18
     }
 
     @Synchronized
